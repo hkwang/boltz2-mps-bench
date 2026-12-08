@@ -1,0 +1,157 @@
+From cc68cb5eedcaca762dc8f0df37cc879248f5b0fc Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 05:55:46 -0800
+Subject: [PATCH 29/36] Start-up: lazy sklearn/pandas imports; warm the Boltz-2
+ data module in the background on MPS
+
+- mmcif.py imported sklearn (KDTree) at module level and csv.py imported
+  pandas; both load on every predict via the YAML schema parser (~0.3 s).
+  Import them where they are used.
+- On MPS, import boltz.data.module.inferencev2 (numba + cached kernels) and
+  compile numba's typed dict in a daemon thread while inputs are processed
+  and the checkpoint loads; the data module import moves to its use sites.
+Real CLI cold (s1 config, 65 W): l0092 6.10 -> 5.57 s, pdl1 11.22 -> 10.66 s;
+CIFs byte-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/data/parse/csv.py      |  2 +-
+ src/boltz/data/parse/mmcif.py    |  6 ++++--
+ src/boltz/main.py                | 29 ++++++++++++++++++++++++++++-
+ src/boltz/upstream/contract.json |  6 +++---
+ 4 files changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/src/boltz/data/parse/csv.py b/src/boltz/data/parse/csv.py
+index 8b4288e..d0b62cf 100644
+--- a/src/boltz/data/parse/csv.py
++++ b/src/boltz/data/parse/csv.py
+@@ -2,7 +2,6 @@ from pathlib import Path
+ from typing import Optional
+ 
+ import numpy as np
+-import pandas as pd
+ 
+ from boltz.data import const
+ from boltz.data.types import MSA, MSADeletion, MSAResidue, MSASequence
+@@ -37,6 +36,7 @@ def _parse_csv(
+     keep_paired_duplicates: bool,
+ ) -> MSA:
+     """Parse CSV records with the caller's paired-sequence duplicate policy."""
++    import pandas as pd  # lazy: ~0.2 s at start-up, only needed for CSV MSAs
+     from pandas._libs.parsers import STR_NA_VALUES
+ 
+     # Pandas 3.1 applies NA filtering after converters. Preserve sequence text
+diff --git a/src/boltz/data/parse/mmcif.py b/src/boltz/data/parse/mmcif.py
+index 9ad041e..03a9668 100644
+--- a/src/boltz/data/parse/mmcif.py
++++ b/src/boltz/data/parse/mmcif.py
+@@ -9,7 +9,6 @@ import numpy as np
+ from rdkit import rdBase
+ from rdkit.Chem import AllChem
+ from rdkit.Chem.rdchem import Mol
+-from sklearn.neighbors import KDTree
+ 
+ from boltz.data import const
+ from boltz.data.mol import load_molecules
+@@ -347,7 +346,10 @@ def _compute_interfaces(atom_data: np.ndarray, chain_data: np.ndarray) -> np.nda
+     coords = coords[mask]
+     chain_ids = chain_ids[mask]
+ 
+-    # Compute the distance matrix
++    # Compute the distance matrix (sklearn is imported lazily: it costs ~0.4 s at
++    # start-up and is only needed when parsing structures with interfaces)
++    from sklearn.neighbors import KDTree
++
+     tree = KDTree(coords, metric="euclidean")
+     query = tree.query_radius(coords, const.atom_interface_cutoff)
+ 
+diff --git a/src/boltz/main.py b/src/boltz/main.py
+index a6681fe..70da429 100644
+--- a/src/boltz/main.py
++++ b/src/boltz/main.py
+@@ -1277,6 +1277,21 @@ def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **k
+ 
+ 
+ @functools.cache
++def _warm_boltz2_data() -> None:
++    """Import the Boltz-2 data module and compile numba's typed dict (background thread)."""
++    try:
++        import numba
++
++        import boltz.data.module.inferencev2  # noqa: F401
++
++        numba.typed.Dict.empty(
++            key_type=numba.types.Tuple([numba.types.int64, numba.types.int64, numba.types.int64]),
++            value_type=numba.types.int64,
++        )
++    except Exception:  # noqa: BLE001, S110
++        pass
++
++
+ def _keep_on_device_strategy():  # noqa: ANN202
+     """Single-device strategy class whose teardown leaves the model on the device.
+ 
+@@ -1627,8 +1642,16 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+ 
+     from boltz.data import const
+     from boltz.data.module.inference import BoltzInferenceDataModule
+-    from boltz.data.module.inferencev2 import Boltz2InferenceDataModule
+     from boltz.data.types import Manifest
++
++    if accelerator == "mps":
++        # The Boltz-2 data module pulls in numba (import + cached-kernel load, and a
++        # typed-dict compile on first use: ~0.25 s). Nothing needs it until the data
++        # module is built, so warm it in the background while inputs are processed
++        # and the checkpoint loads. Importers below block on the module lock.
++        import threading
++
++        threading.Thread(target=_warm_boltz2_data, daemon=True).start()
+     from boltz.data.write.writer import (
+         BoltzAffinityWriter,
+         BoltzWriter,
+@@ -1984,6 +2007,8 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+ 
+         # Create data module
+         if model == "boltz2":
++            from boltz.data.module.inferencev2 import Boltz2InferenceDataModule
++
+             in_process = _in_process_loading(
+                 num_workers, len(processed.manifest.records), batch_size
+             )
+@@ -2115,6 +2140,8 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             output_dir=out_dir / "predictions",
+         )
+ 
++        from boltz.data.module.inferencev2 import Boltz2InferenceDataModule
++
+         in_process = _in_process_loading(
+             num_workers, len(manifest_filtered.records), 1
+         )
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index 4b2b2a2..d1d9124 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -216,9 +216,9 @@
+     "data/pad.py": "3b808638e7394f016eb9678fee12a330822c96375f2e3f9526d5d07955c5c7cb",
+     "data/parse/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "data/parse/a3m.py": "f1e9b0b60e12ff17aa5cdf95a4ba2f1cfbaa7551f134f4e06ffab414752f7380",
+-    "data/parse/csv.py": "e69f145e230ca35e2ed55cbb6442d49468eff33b8036dcc5bacbeb42e05cb78e",
++    "data/parse/csv.py": "3a89ee5db32fbdbe2210164e3097848f21bc91bf122141e04e742565f3465d56",
+     "data/parse/fasta.py": "5bb98ba784a80187038b325af2a6e068ee3587aa706406093b2b885120b08c92",
+-    "data/parse/mmcif.py": "e332f191e23a7a5b52625c887793fb949fdb5487d9d215823be55cd527bc4884",
++    "data/parse/mmcif.py": "1d7d9831cdc63c949e168abdc817be1ae27349c9d10dc71d8fe2de21ee824899",
+     "data/parse/mmcif_with_constraints.py": "db9d36073cf718449835783fea2c0ddaf6ae036d8858caa4155e7fd0ae1b8768",
+     "data/parse/pdb.py": "5d50a62f86eec1dfa41fb8e9d649bb8d40f8dee22f98565399fcaca63bd4c47e",
+     "data/parse/schema.py": "4fa54f4f86a1994f6e79053f03e87e35caca14f5db0517397563c9796bc69f1d",
+@@ -238,7 +238,7 @@
+     "data/write/pdb.py": "bf7f59ca039609db870048eb6f6ab3e99112a4680fc3d9592cedf7ac17f0e8d2",
+     "data/write/utils.py": "d8fcef78ce2a67b01a76bbb5433a22d83862b7fb382d7973e1c797a46262e32d",
+     "data/write/writer.py": "33e9c462e8f943830f2bc9a0f01ba8c08a50124dff3ebfbfd9a4035638e027ec",
+-    "main.py": "8b46e8578618d4ea09aa8a600a2440a6652de1f826bd68235338880ddea37367",
++    "main.py": "13834d5940b439d4e77029314debd24e8da84ad336cfa935c66ebb9c483ee425",
+     "model/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/fast_load.py": "e43c9c373aaaee685e23f1e5450b15ffd67c243a3a0956b6cd58e34edca2b49d",
+     "model/layers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+-- 
+2.50.1 (Apple Git-155)
+

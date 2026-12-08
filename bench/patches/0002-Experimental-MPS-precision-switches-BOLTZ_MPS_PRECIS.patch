@@ -1,0 +1,119 @@
+From c65ae34fc527310d2e841c1ae9fac28a4325e1fe Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Sun, 6 Dec 2026 10:08:10 -0800
+Subject: [PATCH 02/36] Experimental MPS precision switches:
+ BOLTZ_MPS_PRECISION, BOLTZ_MPS_DIFFUSION_DTYPE
+
+Opt-in only; defaults unchanged (fp32 on MPS).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/main.py                      | 22 +++++++++++++--
+ src/boltz/model/modules/diffusionv2.py | 37 ++++++++++++++++++++++----
+ 2 files changed, 52 insertions(+), 7 deletions(-)
+
+diff --git a/src/boltz/main.py b/src/boltz/main.py
+index f6742ea..804df69 100644
+--- a/src/boltz/main.py
++++ b/src/boltz/main.py
+@@ -119,6 +119,21 @@ def _available_cpu_count() -> int:
+         return os.cpu_count() or 1
+ 
+ 
++MPS_PRECISIONS = {"32": 32, "bf16-mixed": "bf16-mixed", "16-mixed": "16-mixed"}
++
++
++def _mps_precision():
++    """Lightning precision on MPS from BOLTZ_MPS_PRECISION (default fp32)."""
++    value = os.environ.get("BOLTZ_MPS_PRECISION", "32").strip().lower()
++    if value not in MPS_PRECISIONS:
++        msg = (
++            f"BOLTZ_MPS_PRECISION={value!r} is not one of "
++            f"{', '.join(MPS_PRECISIONS)}."
++        )
++        raise click.BadParameter(msg)
++    return MPS_PRECISIONS[value]
++
++
+ def _in_process_loading(num_workers: int, num_records: int, batch_size: int) -> bool:
+     """Whether to load the only prediction batch in the main process.
+ 
+@@ -1741,8 +1756,11 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+         write_embeddings=write_embeddings,
+     )
+ 
+-    # MPS and CPU do not support bf16-mixed
+-    if accelerator in ("mps", "cpu"):
++    # CPU does not support bf16-mixed. MPS defaults to fp32; BOLTZ_MPS_PRECISION
++    # opts in to the CUDA path's bf16-mixed autocast (or 16-mixed) on MPS.
++    if accelerator == "mps":
++        precision = _mps_precision()
++    elif accelerator == "cpu":
+         precision = 32
+     elif model == "boltz1":
+         precision = 32
+diff --git a/src/boltz/model/modules/diffusionv2.py b/src/boltz/model/modules/diffusionv2.py
+index b01401d..bac7198 100644
+--- a/src/boltz/model/modules/diffusionv2.py
++++ b/src/boltz/model/modules/diffusionv2.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from math import sqrt
+ 
+ import numpy as np
+@@ -212,6 +213,25 @@ class DiffusionModule(Module):
+         return r_update
+ 
+ 
++_MPS_SCORE_DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
++
++
++def _mps_score_autocast_dtype(device: torch.device):
++    """Experimental: BOLTZ_MPS_DIFFUSION_DTYPE=fp16|bf16 autocasts the score network on MPS.
++
++    The sampler's coordinate updates stay in fp32 either way.
++    """
++    if device.type != "mps":
++        return None
++    value = os.environ.get("BOLTZ_MPS_DIFFUSION_DTYPE", "").strip().lower()
++    if value in ("", "fp32", "32", "off"):
++        return None
++    if value not in _MPS_SCORE_DTYPES:
++        msg = f"BOLTZ_MPS_DIFFUSION_DTYPE={value!r} must be fp16, bf16 or fp32"
++        raise ValueError(msg)
++    return _MPS_SCORE_DTYPES[value]
++
++
+ class AtomDiffusion(Module):
+     def __init__(
+         self,
+@@ -298,11 +318,18 @@ class AtomDiffusion(Module):
+ 
+         padded_sigma = rearrange(sigma, "b -> b 1 1")
+ 
+-        r_update = self.score_model(
+-            r_noisy=self.c_in(padded_sigma) * noised_atom_coords,
+-            times=self.c_noise(sigma),
+-            **network_condition_kwargs,
+-        )
++        score_dtype = _mps_score_autocast_dtype(noised_atom_coords.device)
++        with torch.autocast(
++            noised_atom_coords.device.type,
++            dtype=score_dtype or torch.float32,
++            enabled=score_dtype is not None,
++        ):
++            r_update = self.score_model(
++                r_noisy=self.c_in(padded_sigma) * noised_atom_coords,
++                times=self.c_noise(sigma),
++                **network_condition_kwargs,
++            )
++        r_update = r_update.float()
+ 
+         denoised_coords = (
+             self.c_skip(padded_sigma) * noised_atom_coords
+-- 
+2.50.1 (Apple Git-155)
+

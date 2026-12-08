@@ -1,0 +1,12 @@
+kernel=0 eager fp32       91.9 ms
+kernel=0 eager bf16       66.2 ms
+kernel=0 compiled bf16    22.3 ms
+kernel=1 eager fp32       55.8 ms
+kernel=1 eager bf16       33.1 ms
+kernel=1 compiled bf16    18.1 ms
+('0', 'eager fp32') max|dz| vs stock fp32 (real tokens): 0.00e+00
+('0', 'eager bf16') max|dz| vs stock fp32 (real tokens): 6.76e+01
+('0', 'compiled bf16') max|dz| vs stock fp32 (real tokens): 4.81e+01
+('1', 'eager fp32') max|dz| vs stock fp32 (real tokens): 1.47e-03
+('1', 'eager bf16') max|dz| vs stock fp32 (real tokens): 6.33e+01
+('1', 'compiled bf16') max|dz| vs stock fp32 (real tokens): 5.04e+01

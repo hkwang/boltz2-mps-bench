@@ -1,0 +1,27 @@
+step,commits,change,kind,config,target,before_s,after_s,after_min_s,after_max_s,delta_s,delta_lo_s,delta_hi_s
+stock,2d3f8ac,Stock Boltz-2 (fp32),start,stock,l0092_gal,,29.35,29.22,29.41,,,
+stock,2d3f8ac,Stock Boltz-2 (fp32),start,stock,pdl1_hbr35dm,,56.19,55.78,56.21,,,
+1,32d6913…10ee45f,"Start-up/teardown trims, fused fp32 triangle-attention kernel, token-transformer kernels, denoiser cache",bitwise-or-fp32,fp32 default,l0092_gal,29.35,12.8,12.7,12.9,-16.55,-16.71,-16.32
+1,32d6913…10ee45f,"Start-up/teardown trims, fused fp32 triangle-attention kernel, token-transformer kernels, denoiser cache",bitwise-or-fp32,fp32 default,pdl1_hbr35dm,56.19,30.6,30.5,30.6,-25.59,-25.71,-25.18
+2,ac7c460,"Split-fp16 tensor-op GEMMs (fp32 = hi + lo, three fp16 products)",bitwise-or-fp32,s32,l0092_gal,12.8,12.0,,,-0.8,,
+2,ac7c460,"Split-fp16 tensor-op GEMMs (fp32 = hi + lo, three fp16 products)",bitwise-or-fp32,s32,pdl1_hbr35dm,30.6,23.4,,,-7.2,,
+3,"d4a5c07, 10ee45f (env)",Fused fp16 denoiser GEMMs on the split trunk (s16 mode),reduced,s16d (pre-682ad81),l0092_gal,12.0,9.7,,,-2.3,,
+3,"d4a5c07, 10ee45f (env)",Fused fp16 denoiser GEMMs on the split trunk (s16 mode),reduced,s16d (pre-682ad81),pdl1_hbr35dm,23.4,18.2,,,-5.2,,
+4,682ad81,Pair-stack residual updates fused into GEMM epilogues,bitwise-or-fp32,s16d,l0092_gal,9.7,9.4,9.4,9.4,-0.3,,
+4,682ad81,Pair-stack residual updates fused into GEMM epilogues,bitwise-or-fp32,s16d,pdl1_hbr35dm,18.2,16.8,16.8,16.9,-1.4,,
+5,"2272f91, 9bb047a","Single-product GEMMs: fp16 operands, fp32 accumulation (s1 mode)",reduced,s1d,l0092_gal,9.4,8.9,8.8,8.9,-0.5,-0.6,-0.5
+5,"2272f91, 9bb047a","Single-product GEMMs: fp16 operands, fp32 accumulation (s1 mode)",reduced,s1d,pdl1_hbr35dm,16.8,15.0,14.8,15.0,-1.8,-2.1,-1.8
+6,627ff97,No host syncs per diffusion step; GPU 3x3 SVD,validated,s1g,l0092_gal,8.9,8.3,8.2,8.3,-0.6,-0.7,-0.5
+6,627ff97,No host syncs per diffusion step; GPU 3x3 SVD,validated,s1g,pdl1_hbr35dm,15.0,14.1,14.1,14.1,-0.9,-0.9,-0.7
+7,"6c7d301, 2c86aad","Cold start (deferred RNG draws, bulk weight move, fast exit); tensor-op store epilogues",bitwise-or-fp32,s1h,l0092_gal,8.3,6.91,6.83,6.93,-1.39,-1.47,-1.27
+7,"6c7d301, 2c86aad","Cold start (deferred RNG draws, bulk weight move, fast exit); tensor-op store epilogues",bitwise-or-fp32,s1h,pdl1_hbr35dm,14.1,12.25,12.21,12.45,-1.85,-1.89,-1.65
+8,"64d16dd, 330992b",fp16 q/k/v/g into the triangle-attention core; more store epilogues,validated,s1a,l0092_gal,6.91,6.47,6.45,6.5,-0.44,-0.48,-0.33
+8,"64d16dd, 330992b",fp16 q/k/v/g into the triangle-attention core; more store epilogues,validated,s1a,pdl1_hbr35dm,12.25,11.86,11.85,11.89,-0.39,-0.6,-0.32
+9,0b42ef1…4581bf7,Fused windowed atom attention; raw AdaLN conditioning in-kernel,bitwise-or-fp32,s1c,l0092_gal,6.47,6.1,6.04,6.15,-0.37,-0.46,-0.3
+9,0b42ef1…4581bf7,Fused windowed atom attention; raw AdaLN conditioning in-kernel,bitwise-or-fp32,s1c,pdl1_hbr35dm,11.86,11.22,11.21,11.24,-0.64,-0.68,-0.61
+10,cc68cb5,Lazy sklearn/pandas imports; numba warm-up thread,bitwise-or-fp32,s1f,l0092_gal,6.1,5.57,5.52,5.62,-0.53,-0.63,-0.42
+10,cc68cb5,Lazy sklearn/pandas imports; numba warm-up thread,bitwise-or-fp32,s1f,pdl1_hbr35dm,11.22,10.66,10.6,10.73,-0.56,-0.64,-0.48
+11,"9886265, ca28526",Checkpoint straight from file to GPU; skip constant init fills,bitwise-or-fp32,s1i,l0092_gal,5.57,5.22,5.21,5.23,-0.35,-0.41,-0.29
+11,"9886265, ca28526",Checkpoint straight from file to GPU; skip constant init fills,bitwise-or-fp32,s1i,pdl1_hbr35dm,10.66,10.27,10.25,10.29,-0.39,-0.48,-0.31
+12,40687e5…deff97b,32x128 GEMM tiles; fused pair-bias kernel; tensor-op triangle and token attention,validated,s1l,l0092_gal,5.22,4.92,4.91,4.97,-0.3,-0.32,-0.24
+12,40687e5…deff97b,32x128 GEMM tiles; fused pair-bias kernel; tensor-op triangle and token attention,validated,s1l,pdl1_hbr35dm,10.27,8.64,8.62,8.77,-1.63,-1.67,-1.48

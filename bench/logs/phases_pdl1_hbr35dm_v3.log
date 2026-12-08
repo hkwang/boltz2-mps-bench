@@ -1,0 +1,115 @@
+Running on Apple Silicon GPU (MPS).
+Seed set to 0
+Checking input data.
+All inputs are already processed.
+Processing 0 inputs with 0 threads.
+0it [00:00, ?it/s]0it [00:00, ?it/s]
+Found 1 existing predictions, will override.
+Running structure prediction for 1 input.
+Using bfloat16 Automatic Mixed Precision (AMP)
+GPU available: True (mps), used: True
+TPU available: False, using: 0 TPU cores
+/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/pytorch_lightning/trainer/connectors/logger_connector/logger_connector.py:76: Starting from v1.9.0, `tensorboardX` has been removed as a dependency of the `pytorch_lightning` package, due to potential conflicts with other packages in the ML ecosystem. For this reason, `logger=True` will use `CSVLogger` as the default logger, unless the `tensorboard` or `tensorboardX` packages are found. Please `pip install lightning[extra]` or one of them to enable TensorBoard support by default
+💡 Tip: For seamless cloud logging and experiment tracking, try installing [litlogger](https://pypi.org/project/litlogger/) to enable LitLogger, which logs metrics and artifacts automatically to the Lightning Experiments platform.
+💡 Tip: For seamless cloud uploads and versioning, try installing [litmodels](https://pypi.org/project/litmodels/) to enable LitModelCheckpoint, which syncs automatically with the Lightning model registry.
+/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/pytorch_lightning/utilities/_pytree.py:21: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/pytorch_lightning/trainer/connectors/data_connector.py:434: The 'predict_dataloader' does not have many workers which may be a bottleneck. Consider increasing the value of the `num_workers` argument` to `num_workers=17` in the `DataLoader` to improve performance.
+Predicting: |          | 0/? [00:00<?, ?it/s]Predicting: |          | 0/? [00:00<?, ?it/s]Predicting DataLoader 0:   0%|          | 0/1 [00:00<?, ?it/s]Predicting DataLoader 0: 100%|██████████| 1/1 [00:14<00:00,  0.07it/s]Number of failed examples: 0
+Predicting DataLoader 0: 100%|██████████| 1/1 [00:14<00:00,  0.07it/s]
+{
+ "timeline": [
+  [
+   "imports_done",
+   2.015
+  ],
+  [
+   "process_inputs:start",
+   2.238
+  ],
+  [
+   "process_inputs:end",
+   2.247
+  ],
+  [
+   "load_from_checkpoint:start",
+   2.249
+  ],
+  [
+   "load_state_dict:start",
+   3.328
+  ],
+  [
+   "load_state_dict:end",
+   3.458
+  ],
+  [
+   "load_from_checkpoint:end",
+   3.493
+  ],
+  [
+   "trainer_predict:start",
+   3.564
+  ],
+  [
+   "on_predict_start:start",
+   4.581
+  ],
+  [
+   "on_predict_start:end",
+   4.581
+  ],
+  [
+   "predict_step:start",
+   5.091
+  ],
+  [
+   "predict_step:end",
+   18.872
+  ],
+  [
+   "write_outputs:start",
+   18.872
+  ],
+  [
+   "write_outputs:end",
+   19.333
+  ],
+  [
+   "trainer_predict:end",
+   20.193
+  ],
+  [
+   "cli_return",
+   20.193
+  ]
+ ],
+ "phases": {
+  "load_checkpoint": 1.2446635410306044,
+  "input_embedder": 0.07973541703540832,
+  "msa_module": 2.0575952500803396,
+  "pairformer_module": 4.9753317079739645,
+  "distogram_module": 0.002342541003599763,
+  "diffusion_conditioning": 0.04141066700685769,
+  "score_model_calls": 5.412429912830703,
+  "diffusion_sample": 5.9175399169907905,
+  "confidence_module": 0.48959370801458135,
+  "predict_step": 13.781401290965732
+ },
+ "phase_calls": {
+  "input_embedder": 1,
+  "msa_module": 4,
+  "pairformer_module": 4,
+  "distogram_module": 1,
+  "diffusion_conditioning": 1,
+  "score_model_calls": 200,
+  "diffusion_sample": 1,
+  "confidence_module": 1,
+  "predict_step": 1
+ },
+ "wall_cli": 18.17724258400267,
+ "exit": 0,
+ "peak_mps_driver_GiB": 4.02703857421875,
+ "peak_mps_current_GiB": 3.039644718170166,
+ "peak_rss_GiB": 4.4794769287109375,
+ "torch": "2.15.0"
+}

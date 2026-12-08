@@ -1,0 +1,10 @@
+PairformerLayer ['pre_norm_s', 'attention', 'tri_mul_out', 'tri_mul_in', 'tri_att_start', 'tri_att_end', 'transition_s', 'transition_z', 's_post_norm']
+tri_mul_out                     10.51 ms
+tri_mul_in                      10.48 ms
+tri_att_start                   24.12 ms
+tri_att_end                     28.85 ms
+transition_z                    11.89 ms
+attention(s)                     1.11 ms
+transition_s                     0.24 ms
+sum                             87.20 ms
+full layer                      90.03 ms

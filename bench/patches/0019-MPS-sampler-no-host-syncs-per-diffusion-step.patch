@@ -1,0 +1,375 @@
+From 627ff97ff2044553e4c4819cc68581229dfab57e Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 00:42:26 -0800
+Subject: [PATCH 19/36] MPS sampler: no host syncs per diffusion step
+
+- Read the noise schedule once (tolist) instead of three .item() syncs per
+  step; identical values, predictions bit-identical.
+- weighted_rigid_align can defer its two diagnostic checks (collected as
+  device tensors, reported once after sampling) instead of syncing each step.
+- BOLTZ_MPS_GPU_SVD=1: batched 3x3 SVD on the GPU (one-sided Jacobi, fp32)
+  replaces torch.linalg.svd's CPU fallback in the alignment; agrees with LAPACK
+  to fp32 rounding (fp32-path predictions move 4-7e-5 A).
+
+Per sampling step: pdl1 19.2 -> 16.7 ms, l0092 ~12 -> 8.6 ms (split trunk,
+fp16 fused denoiser, cache).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/model/layers/mps_linalg.py   | 114 +++++++++++++++++++++++++
+ src/boltz/model/loss/diffusionv2.py    |  47 ++++++++--
+ src/boltz/model/modules/diffusionv2.py |  16 +++-
+ src/boltz/upstream/contract.json       |   5 +-
+ tests/model/layers/test_mps_linalg.py  |  44 ++++++++++
+ 5 files changed, 216 insertions(+), 10 deletions(-)
+ create mode 100644 src/boltz/model/layers/mps_linalg.py
+ create mode 100644 tests/model/layers/test_mps_linalg.py
+
+diff --git a/src/boltz/model/layers/mps_linalg.py b/src/boltz/model/layers/mps_linalg.py
+new file mode 100644
+index 0000000..b2b56b5
+--- /dev/null
++++ b/src/boltz/model/layers/mps_linalg.py
+@@ -0,0 +1,114 @@
++"""Batched 3x3 SVD on the GPU for MPS (``BOLTZ_MPS_GPU_SVD=1``).
++
++``torch.linalg.svd`` falls back to the CPU on MPS, which synchronizes with the device. The diffusion
++sampler aligns the noisy coordinates to the denoised ones (a 3x3 SVD) every step, so each step
++waits for the GPU and the GPU then idles while the next step is enqueued. This kernel computes the
++SVD on the GPU with one-sided (Hestenes) Jacobi rotations in fp32, one thread per matrix, and
++returns ``(U, S, Vh)`` in ``torch.linalg.svd``'s convention (singular values descending). Results
++agree with LAPACK to fp32 rounding; the rotation built from them in ``weighted_rigid_align`` is
++unique up to that rounding.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++
++ENV_VAR = "BOLTZ_MPS_GPU_SVD"
++
++_SRC = r"""
++#include <metal_stdlib>
++using namespace metal;
++
++kernel void svd3(device const float* A [[buffer(0)]], device float* U [[buffer(1)]],
++                 device float* S [[buffer(2)]], device float* Vh [[buffer(3)]],
++                 constant uint& n [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
++    if (gid >= n) return;
++    float a[3][3], v[3][3];
++    for (int i = 0; i < 3; ++i)
++        for (int j = 0; j < 3; ++j) { a[i][j] = A[gid * 9 + i * 3 + j]; v[i][j] = (i == j) ? 1.0f : 0.0f; }
++    // one-sided Jacobi: orthogonalize the columns of a; v accumulates the right rotations
++    for (int sweep = 0; sweep < 12; ++sweep) {
++        float off = 0.0f;
++        for (int p = 0; p < 2; ++p) {
++            for (int q = p + 1; q < 3; ++q) {
++                float alpha = 0.0f, beta = 0.0f, gamma = 0.0f;
++                for (int i = 0; i < 3; ++i) {
++                    alpha += a[i][p] * a[i][p];
++                    beta += a[i][q] * a[i][q];
++                    gamma += a[i][p] * a[i][q];
++                }
++                if (gamma == 0.0f) continue;
++                off = max(off, fabs(gamma) / sqrt(alpha * beta + 1e-38f));
++                const float zeta = (beta - alpha) / (2.0f * gamma);
++                const float t = copysign(1.0f, zeta) / (fabs(zeta) + sqrt(1.0f + zeta * zeta));
++                const float c = rsqrt(1.0f + t * t), s = c * t;
++                for (int i = 0; i < 3; ++i) {
++                    const float x = a[i][p], y = a[i][q];
++                    a[i][p] = c * x - s * y; a[i][q] = s * x + c * y;
++                    const float vx = v[i][p], vy = v[i][q];
++                    v[i][p] = c * vx - s * vy; v[i][q] = s * vx + c * vy;
++                }
++            }
++        }
++        if (off < 1e-7f) break;
++    }
++    float sv[3];
++    for (int j = 0; j < 3; ++j) sv[j] = sqrt(a[0][j] * a[0][j] + a[1][j] * a[1][j] + a[2][j] * a[2][j]);
++    int ord[3] = {0, 1, 2};
++    for (int i = 0; i < 2; ++i)
++        for (int j = 0; j < 2 - i; ++j)
++            if (sv[ord[j]] < sv[ord[j + 1]]) { int t = ord[j]; ord[j] = ord[j + 1]; ord[j + 1] = t; }
++    float u[3][3];
++    for (int k = 0; k < 3; ++k) {
++        const int j = ord[k];
++        const float inv = sv[j] > 0.0f ? 1.0f / sv[j] : 0.0f;
++        for (int i = 0; i < 3; ++i) u[i][k] = a[i][j] * inv;
++    }
++    // a zero singular value leaves its left vector undefined: complete U to an orthonormal basis
++    if (sv[ord[2]] == 0.0f) {
++        const float3 c0 = float3(u[0][0], u[1][0], u[2][0]), c1 = float3(u[0][1], u[1][1], u[2][1]);
++        const float3 c2 = normalize(cross(c0, c1));
++        u[0][2] = c2.x; u[1][2] = c2.y; u[2][2] = c2.z;
++    }
++    for (int k = 0; k < 3; ++k) {
++        const int j = ord[k];
++        S[gid * 3 + k] = sv[j];
++        for (int i = 0; i < 3; ++i) {
++            U[gid * 9 + i * 3 + k] = u[i][k];
++            Vh[gid * 9 + k * 3 + i] = v[i][j];
++        }
++    }
++}
++"""
++
++_LIB = None
++
++
++def _lib():
++    global _LIB
++    if _LIB is None:
++        _LIB = torch.mps.compile_shader(_SRC)
++    return _LIB
++
++
++def enabled(x: torch.Tensor) -> bool:
++    return (
++        x.is_mps
++        and x.dtype == torch.float32
++        and x.shape[-2:] == (3, 3)
++        and os.environ.get(ENV_VAR, "0").strip().lower() in ("1", "on", "true")
++    )
++
++
++def svd3(a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Batched SVD of fp32 [..., 3, 3] MPS matrices without a host sync: (U, S, Vh)."""
++    batch = a.shape[:-2]
++    a2 = a.reshape(-1, 3, 3).contiguous()
++    n = a2.shape[0]
++    u = torch.empty_like(a2)
++    vh = torch.empty_like(a2)
++    s = torch.empty((n, 3), device=a.device, dtype=a.dtype)
++    _lib().svd3(a2, u, s, vh, n, threads=(n, 1, 1), group_size=(min(n, 64), 1, 1))
++    return u.view(*batch, 3, 3), s.view(*batch, 3), vh.view(*batch, 3, 3)
+diff --git a/src/boltz/model/loss/diffusionv2.py b/src/boltz/model/loss/diffusionv2.py
+index ce11f5f..e2a9157 100644
+--- a/src/boltz/model/loss/diffusionv2.py
++++ b/src/boltz/model/loss/diffusionv2.py
+@@ -5,15 +5,23 @@ import torch
+ import torch.nn.functional as F
+ from einops import einsum, rearrange
+ 
++from boltz.model.layers import mps_linalg
++
+ 
+ def weighted_rigid_align(
+     true_coords,  # Float['b n 3'],       #  true coordinates
+     pred_coords,  # Float['b n 3'],       # predicted coordinates
+     weights,  # Float['b n'],             # weights for each atom
+     mask,  # Bool['b n'] | None = None    # mask for variable lengths
++    deferred_warnings=None,  # list | None: collect the warning conditions as tensors (no host sync)
+ ):  # -> Float['b n 3']:
+     """Algorithm 28 : note there is a problem with the pseudocode in the paper where predicted and
+-    GT are swapped in algorithm 28, but correct in equation (2)."""
++    GT are swapped in algorithm 28, but correct in equation (2).
++
++    With ``deferred_warnings`` (a list), the two diagnostic checks are appended as device tensors
++    instead of being evaluated here, so a sampling loop does not synchronize with the device every
++    step; report them afterwards with ``report_deferred_align_warnings``.
++    """
+ 
+     out_shape = torch.broadcast_shapes(true_coords.shape, pred_coords.shape)
+     *batch_size, num_points, dim = out_shape
+@@ -31,7 +39,9 @@ def weighted_rigid_align(
+     true_coords_centered = true_coords - true_centroid
+     pred_coords_centered = pred_coords - pred_centroid
+ 
+-    if torch.any(mask.sum(dim=-1) < (dim + 1)):
++    if deferred_warnings is not None:
++        deferred_warnings.append(("points", torch.any(mask.sum(dim=-1) < (dim + 1))))
++    elif torch.any(mask.sum(dim=-1) < (dim + 1)):
+         print(
+             "Warning: The size of one of the point clouds is <= dim+1. "
+             + "`WeightedRigidAlign` cannot return a unique rotation."
+@@ -49,13 +59,19 @@ def weighted_rigid_align(
+     original_dtype = cov_matrix.dtype
+     cov_matrix_32 = cov_matrix.to(dtype=torch.float32)
+ 
+-    U, S, V = torch.linalg.svd(
+-        cov_matrix_32, driver="gesvd" if cov_matrix_32.is_cuda else None
+-    )
++    if mps_linalg.enabled(cov_matrix_32):
++        U, S, V = mps_linalg.svd3(cov_matrix_32)  # on the GPU: no host sync
++    else:
++        U, S, V = torch.linalg.svd(
++            cov_matrix_32, driver="gesvd" if cov_matrix_32.is_cuda else None
++        )
+     V = V.mH
+ 
+     # Catch ambiguous rotation by checking the magnitude of singular values
+-    if (S.abs() <= 1e-15).any() and not (num_points < (dim + 1)):
++    if deferred_warnings is not None:
++        if not (num_points < (dim + 1)):
++            deferred_warnings.append(("rank", (S.abs() <= 1e-15).any()))
++    elif (S.abs() <= 1e-15).any() and not (num_points < (dim + 1)):
+         print(
+             "Warning: Excessively low rank of "
+             + "cross-correlation between aligned point clouds. "
+@@ -85,6 +101,25 @@ def weighted_rigid_align(
+     return aligned_coords
+ 
+ 
++
++def report_deferred_align_warnings(deferred_warnings):
++    """Print each deferred weighted_rigid_align warning once (one host sync)."""
++    if not deferred_warnings:
++        return
++    flags = torch.stack([flag for _, flag in deferred_warnings]).cpu().tolist()
++    seen = {kind for (kind, _), hit in zip(deferred_warnings, flags) if hit}
++    if "points" in seen:
++        print(
++            "Warning: The size of one of the point clouds is <= dim+1. "
++            + "`WeightedRigidAlign` cannot return a unique rotation."
++        )
++    if "rank" in seen:
++        print(
++            "Warning: Excessively low rank of "
++            + "cross-correlation between aligned point clouds. "
++            + "`WeightedRigidAlign` cannot return a unique rotation."
++        )
++
+ def smooth_lddt_loss(
+     pred_coords,  # Float['b n 3'],
+     true_coords,  # Float['b n 3'],
+diff --git a/src/boltz/model/modules/diffusionv2.py b/src/boltz/model/modules/diffusionv2.py
+index bac7198..71d50d4 100644
+--- a/src/boltz/model/modules/diffusionv2.py
++++ b/src/boltz/model/modules/diffusionv2.py
+@@ -16,6 +16,7 @@ import boltz.model.layers.initialize as init
+ from boltz.model.layers import denoiser_inference
+ from boltz.data import const
+ from boltz.model.loss.diffusionv2 import (
++    report_deferred_align_warnings,
+     smooth_lddt_loss,
+     weighted_rigid_align,
+ )
+@@ -430,7 +431,15 @@ class AtomDiffusion(Module):
+         # get the schedule, which is returned as (sigma, gamma) tuple, and pair up with the next sigma and gamma
+         sigmas = self.sample_schedule(num_sampling_steps)
+         gammas = torch.where(sigmas > self.gamma_min, self.gamma_0, 0.0)
+-        sigmas_and_gammas = list(zip(sigmas[:-1], sigmas[1:], gammas[1:]))
++        # On MPS, read the schedule once instead of three .item() host syncs per step
++        # (same float values either way).
++        defer_sync = self.device.type == "mps"
++        if defer_sync:
++            sigma_list, gamma_list = sigmas.tolist(), gammas.tolist()
++            sigmas_and_gammas = list(zip(sigma_list[:-1], sigma_list[1:], gamma_list[1:]))
++        else:
++            sigmas_and_gammas = list(zip(sigmas[:-1], sigmas[1:], gammas[1:]))
++        align_warnings = [] if defer_sync else None
+         if self.training and self.step_scale_random is not None:
+             step_scale = np.random.choice(self.step_scale_random)
+         else:
+@@ -465,7 +474,8 @@ class AtomDiffusion(Module):
+                     "bmd,bds->bms", scaled_guidance_update, random_R
+                 )
+ 
+-            sigma_tm, sigma_t, gamma = sigma_tm.item(), sigma_t.item(), gamma.item()
++            if not defer_sync:
++                sigma_tm, sigma_t, gamma = sigma_tm.item(), sigma_t.item(), gamma.item()
+ 
+             t_hat = sigma_tm * (1 + gamma)
+             steering_t = 1.0 - (step_idx / num_sampling_steps)
+@@ -608,6 +618,7 @@ class AtomDiffusion(Module):
+                         atom_coords_denoised.float(),
+                         atom_mask.float(),
+                         atom_mask.float(),
++                        deferred_warnings=align_warnings,
+                     )
+ 
+                 atom_coords_noisy = atom_coords_noisy.to(atom_coords_denoised)
+@@ -619,6 +630,7 @@ class AtomDiffusion(Module):
+ 
+             atom_coords = atom_coords_next
+ 
++        report_deferred_align_warnings(align_warnings)
+         return dict(sample_atom_coords=atom_coords, diff_token_repr=token_repr)
+ 
+     def loss_weight(self, sigma):
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index df2bf92..c62b6b6 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -250,6 +250,7 @@
+     "model/layers/fused_diffusion_transformer.py": "82a5e8feee1f6a0022047fc85f1530b2c10fa4d6d73d6ff0e8bef0c04563e237",
+     "model/layers/initialize.py": "803748c97af60dbb0e19282a2508ba0205a4a9dcb3764e12357a933f0f36d964",
+     "model/layers/mps_gemm.py": "14f5741bc65b89874ee4a9f158f4b843916db5737f6a47af2b2a1be9d38850f4",
++    "model/layers/mps_linalg.py": "5733ce811d50d7864294ae72a6451a8db0081c348de3c7bee413a31dd0281a18",
+     "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+     "model/layers/mps_rowwise.py": "988391f40c3f4a6b9dc313c0364c6b3ac2284ac99772a57b0510b84e83c83c97",
+     "model/layers/mps_split_gemm.py": "a0cbaa90188ee5ca4661377927c4d1362e453a7dc19da9b86d37105b76ae0086",
+@@ -271,7 +272,7 @@
+     "model/loss/confidence.py": "ca018acad7e8a7ccf05e58dd9625623f45c62816e70a03dc076e5fbf53d47808",
+     "model/loss/confidencev2.py": "ff7f22a6ac7e87f82775688e2a449839b489d07440cfab108af3ae477be31e72",
+     "model/loss/diffusion.py": "d8bd97f44ae97bf278637cdef2e561172005434ef03f93ea4e519463ce4f01a0",
+-    "model/loss/diffusionv2.py": "16ac97bbc6ee24ab353472031e061c572357e551d8f2860ed19ff1bc79d15460",
++    "model/loss/diffusionv2.py": "616cd7719dd02a530d71a3d59262ce5a429369717b317e8bd1f3b2ef9d58c04c",
+     "model/loss/distogram.py": "79006491376335f9e46b480c34570c797fe8ecacec4d8e134d97e6fa80db5ee0",
+     "model/loss/distogramv2.py": "3e4f440f12e7406fced8cb908eaa6e649d5d25e6b17b6f5db2ec9f8916de8dfd",
+     "model/loss/validation.py": "4b2f015e7cd217c62fba57f2323ee3dee5b216a2764b4c8548b9d1cd0362188a",
+@@ -285,7 +286,7 @@
+     "model/modules/confidencev2.py": "504b663327a5b47fd9a7c9c89a25d3494c6ce2baf1f37454e99061013ff7a1df",
+     "model/modules/diffusion.py": "26185daa47cd76f624a4919fa0264c5c31b37bcec87deb8bc7144ee34699b89d",
+     "model/modules/diffusion_conditioning.py": "6500f3bd894c27d072581810be5548250eba18f1e400af637d554aebc20ce719",
+-    "model/modules/diffusionv2.py": "9e837c98019994fff7767673c0fbfa1e19f55d88cea67fcc7e837797b122ac8c",
++    "model/modules/diffusionv2.py": "92a5ca89148084ba0535dbdf280ef73e3d19b86e69c131f1fdc6c442cbb9e020",
+     "model/modules/encoders.py": "cd7410792cd48dfdf28294bf7ab017584a7193cfbad94f0259c0bf5d357db276",
+     "model/modules/encodersv2.py": "371f12011ac0ad1597feff40ef3edef6fbf5c27942fd427c38f64862e15f2e98",
+     "model/modules/transformers.py": "3043a223826cf598866ed35511b59c9ea2437e33d87f64cb77c9eaa065966251",
+diff --git a/tests/model/layers/test_mps_linalg.py b/tests/model/layers/test_mps_linalg.py
+new file mode 100644
+index 0000000..f7a66b5
+--- /dev/null
++++ b/tests/model/layers/test_mps_linalg.py
+@@ -0,0 +1,44 @@
++"""BOLTZ_MPS_GPU_SVD=1: batched 3x3 SVD on the GPU agrees with torch.linalg.svd."""
++
++import pytest
++import torch
++
++from boltz.model.layers import mps_linalg
++from boltz.model.loss.diffusionv2 import weighted_rigid_align
++
++pytestmark = [
++    pytest.mark.mps,
++    pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
++]
++
++
++def test_svd3_matches_lapack():
++    torch.manual_seed(0)
++    a = torch.randn(257, 3, 3, dtype=torch.float64)
++    a[0] = torch.diag(torch.tensor([3.0, 2.0, 1.0], dtype=torch.float64))  # already diagonal
++    a[1, :, 2] = a[1, :, 0] + a[1, :, 1]  # rank 2
++    a[2] = torch.outer(torch.tensor([1.0, 2.0, 3.0]), torch.tensor([0.5, -1.0, 2.0])).double()  # rank 1
++    u, s, vh = mps_linalg.svd3(a.float().to("mps"))
++    u, s, vh = u.cpu().double(), s.cpu().double(), vh.cpu().double()
++    _, s_ref, _ = torch.linalg.svd(a)
++    assert torch.allclose(s, s_ref, atol=2e-6 * s_ref[:, :1].max())
++    rec = u @ torch.diag_embed(s) @ vh
++    assert (rec - a).abs().max() < 2e-6 * a.abs().max()
++    eye = torch.eye(3, dtype=torch.float64)
++    assert (vh @ vh.mT - eye).abs().max() < 1e-6
++    assert (u[3:] @ u[3:].mT - eye).abs().max() < 1e-6
++
++
++def test_rigid_align_gpu_svd(monkeypatch):
++    torch.manual_seed(1)
++    x = torch.randn(2, 500, 3, device="mps") * 10
++    R, _ = torch.linalg.qr(torch.randn(2, 3, 3))
++    y = x @ R.to("mps").mT + torch.randn(2, 500, 3, device="mps") * 0.5
++    w = torch.ones(2, 500, device="mps")
++    monkeypatch.delenv(mps_linalg.ENV_VAR, raising=False)
++    ref = weighted_rigid_align(x, y, w, w)
++    monkeypatch.setenv(mps_linalg.ENV_VAR, "1")
++    deferred = []
++    out = weighted_rigid_align(x, y, w, w, deferred_warnings=deferred)
++    assert (out - ref).abs().max().item() < 1e-4
++    assert len(deferred) == 2 and not any(bool(f) for _, f in deferred)
+-- 
+2.50.1 (Apple Git-155)
+

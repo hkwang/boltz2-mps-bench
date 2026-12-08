@@ -1,0 +1,375 @@
+From 64b96b3497b5191593d280b9d5514c65aaf4cc17 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 05:29:38 -0800
+Subject: [PATCH 26/36] MPS: fused fp32 windowed atom attention; skip identity
+ repeat_interleave copies
+
+- mps_atom_attention: one Metal kernel per (window, head) replaces the
+  einsum/scale/bias/mask/softmax/einsum/gate chain in AttentionPairBias for
+  windowed (k_in is not s) attention. Bitwise identical CIFs and confidence
+  JSON on l0092 and pdl1 (fp32 and TERMS=1 configs). On by default on MPS;
+  BOLTZ_MPS_ATOM_ATTN=0 disables it.
+- repeat_interleave(multiplicity=1) returns a copy; skip it in the atom
+  encoder/decoder and pair-bias paths (no in-place users).
+- l0092 atom encoder+decoder: 2.78 -> 2.31 ms per diffusion step.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/model/layers/attentionv2.py         |  16 +-
+ src/boltz/model/layers/mps_atom_attention.py  | 153 ++++++++++++++++++
+ src/boltz/model/modules/encodersv2.py         |  12 +-
+ src/boltz/model/modules/transformersv2.py     |   2 +-
+ src/boltz/upstream/contract.json              |   7 +-
+ tests/model/layers/test_mps_atom_attention.py |  44 +++++
+ 6 files changed, 223 insertions(+), 11 deletions(-)
+ create mode 100644 src/boltz/model/layers/mps_atom_attention.py
+ create mode 100644 tests/model/layers/test_mps_atom_attention.py
+
+diff --git a/src/boltz/model/layers/attentionv2.py b/src/boltz/model/layers/attentionv2.py
+index be02f7e..e3332d8 100644
+--- a/src/boltz/model/layers/attentionv2.py
++++ b/src/boltz/model/layers/attentionv2.py
+@@ -6,6 +6,7 @@ from einops.layers.torch import Rearrange
+ from torch import Tensor, nn
+ 
+ import boltz.model.layers.initialize as init
++from boltz.model.layers import mps_atom_attention
+ 
+ 
+ class AttentionPairBias(nn.Module):
+@@ -94,7 +95,7 @@ class AttentionPairBias(nn.Module):
+         v = self.proj_v(k_in).view(B, -1, self.num_heads, self.head_dim)
+ 
+         bias = self.proj_z(z)
+-        bias = bias.repeat_interleave(multiplicity, 0)
++        bias = (bias if multiplicity == 1 else bias.repeat_interleave(multiplicity, 0))
+ 
+         g = self.proj_g(s).sigmoid()
+ 
+@@ -113,6 +114,19 @@ class AttentionPairBias(nn.Module):
+                 scale=self.head_dim ** -0.5,
+             )
+             o = o.transpose(1, 2)
++        elif (
++            k_in is not s
++            and mps_atom_attention.enabled()
++            and mps_atom_attention.eligible(
++                q, k, v, bias, mask, g.view(B, -1, self.num_heads, self.head_dim)
++            )
++        ):
++            # Windowed atom attention: fused kernel computes g * attention.
++            o = mps_atom_attention.atom_attention(
++                q, k, v, bias, mask,
++                g.view(B, -1, self.num_heads, self.head_dim), self.inf,
++            )
++            return self.proj_o(o.reshape(B, -1, self.c_s))
+         else:
+             with torch.autocast(q.device.type, enabled=False):
+                 # Compute attention weights
+diff --git a/src/boltz/model/layers/mps_atom_attention.py b/src/boltz/model/layers/mps_atom_attention.py
+new file mode 100644
+index 0000000..e9193d4
+--- /dev/null
++++ b/src/boltz/model/layers/mps_atom_attention.py
+@@ -0,0 +1,153 @@
++"""Fused windowed atom attention for MPS (fp32).
++
++Replaces the einsum -> scale/bias/mask -> softmax -> einsum -> gate chain of
++``AttentionPairBias`` for the atom transformer's windowed attention (32
++queries x 128 keys per window, head_dim 32) with one Metal kernel. One
++threadgroup handles one (window, head); each simdgroup owns 8 queries,
++computes its 8 x J logits with 8x8 fp32 simdgroup matrices, applies the
++same elementwise chain as the reference in the same order, and multiplies
++the softmax by V. All arithmetic stays fp32.
++
++On by default on MPS (bitwise identical to the einsum path on the
++benchmark targets); ``BOLTZ_MPS_ATOM_ATTN=0`` disables it.
++"""
++
++import os
++
++import torch
++
++ENV_VAR = "BOLTZ_MPS_ATOM_ATTN"
++
++_SRC = r"""
++#include <metal_stdlib>
++#include <metal_simdgroup_matrix>
++using namespace metal;
++// P: 0 Q, 1 J, 2 H, 3..5 q(b,i,h), 6..8 k(b,j,h), 9..11 v(b,j,h), 12..15 bias(b,h,i,j),
++//    16..17 mask(b,j), 18..20 g(b,i,h); out is contiguous (b, i, h, 32)
++kernel void atom_attn(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
++                      device const float* v [[buffer(2)]], device const float* bias [[buffer(3)]],
++                      device const float* mask [[buffer(4)]], device const float* g [[buffer(5)]],
++                      device float* out [[buffer(6)]], constant long* P [[buffer(7)]],
++                      constant float& inf [[buffer(8)]],
++                      uint3 tg [[threadgroup_position_in_grid]],
++                      ushort sg [[simdgroup_index_in_threadgroup]],
++                      ushort lane [[thread_index_in_simdgroup]]) {
++    const int Q = (int)P[0], J = (int)P[1], H = (int)P[2];
++    const int h = tg.y, b = tg.z, i0 = tg.x * 32 + sg * 8;
++    if (i0 >= Q) return;
++    threadgroup float S[4][8 * 128];
++    threadgroup float* Ss = S[sg];
++    device const float* qb = q + b * P[3] + i0 * P[4] + h * P[5];
++    device const float* kb = k + b * P[6] + h * P[8];
++    device const float* vb = v + b * P[9] + h * P[11];
++    simdgroup_float8x8 Qf[4];
++    for (int c = 0; c < 4; ++c) simdgroup_load(Qf[c], qb + c * 8, P[4]);
++    for (int t = 0; t < J / 8; ++t) {
++        simdgroup_float8x8 acc(0.0f);
++        for (int c = 0; c < 4; ++c) {
++            simdgroup_float8x8 Kt;
++            simdgroup_load(Kt, kb + t * 8 * P[7] + c * 8, P[7], ulong2(0, 0), true);
++            simdgroup_multiply_accumulate(acc, Qf[c], Kt, acc);
++        }
++        simdgroup_store(acc, Ss + t * 8, 128);
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    const float scale = sqrt(32.0f);
++    device const float* mb = mask + b * P[16];
++    float mterm[4];
++    for (int u = 0; u < 4; ++u) {
++        const int j = lane + 32 * u;
++        mterm[u] = j < J ? (1.0f - mb[j * P[17]]) * -inf : 0.0f;
++    }
++    for (int r = 0; r < 8; ++r) {
++        device const float* br = bias + b * P[12] + h * P[13] + (i0 + r) * P[14];
++        float s[4], mx = -INFINITY;
++        for (int u = 0; u < 4; ++u) {
++            const int j = lane + 32 * u;
++            s[u] = j < J ? (Ss[r * 128 + j] / scale + br[j * P[15]]) + mterm[u] : -INFINITY;
++            mx = max(mx, s[u]);
++        }
++        mx = simd_max(mx);
++        float sum = 0.0f;
++        for (int u = 0; u < 4; ++u) { s[u] = exp(s[u] - mx); sum += s[u]; }
++        const float il = 1.0f / simd_sum(sum);
++        for (int u = 0; u < 4; ++u) {
++            const int j = lane + 32 * u;
++            if (j < J) Ss[r * 128 + j] = s[u] * il;
++        }
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    simdgroup_float8x8 O[4];
++    for (int c = 0; c < 4; ++c) O[c] = simdgroup_float8x8(0.0f);
++    for (int t = 0; t < J / 8; ++t) {
++        simdgroup_float8x8 Pf;
++        simdgroup_load(Pf, Ss + t * 8, 128);
++        for (int c = 0; c < 4; ++c) {
++            simdgroup_float8x8 Vt;
++            simdgroup_load(Vt, vb + t * 8 * P[10] + c * 8, P[10]);
++            simdgroup_multiply_accumulate(O[c], Pf, Vt, O[c]);
++        }
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    for (int c = 0; c < 4; ++c) simdgroup_store(O[c], Ss + c * 8, 32);
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    for (int e = lane; e < 8 * 32; e += 32) {
++        const int r = e / 32, d = e % 32;
++        out[((long)(b * Q + i0 + r) * H + h) * 32 + d] =
++            g[b * P[18] + (i0 + r) * P[19] + h * P[20] + d] * Ss[r * 32 + d];
++    }
++}
++"""
++
++_LIB = None
++
++
++def _lib():
++    global _LIB
++    if _LIB is None:
++        _LIB = torch.mps.compile_shader(_SRC)
++    return _LIB
++
++
++def enabled() -> bool:
++    return os.environ.get(ENV_VAR, "1") != "0"
++
++
++def eligible(q, k, v, bias, mask, g) -> bool:
++    """q, g: (B, Q, H, 32); k, v: (B, J, H, 32); bias: (B, H, Q, J); mask: (B, J)."""
++    if q.device.type != "mps" or torch.is_grad_enabled():
++        return False
++    ts = (q, k, v, bias, mask, g)
++    if any(t.dtype != torch.float32 for t in ts):
++        return False
++    B, Q, H, D = q.shape
++    J = k.shape[1]
++    return (
++        D == 32
++        and Q % 8 == 0
++        and J % 8 == 0
++        and 0 < J <= 128
++        and tuple(k.shape) == (B, J, H, D)
++        and tuple(v.shape) == (B, J, H, D)
++        and tuple(g.shape) == (B, Q, H, D)
++        and tuple(bias.shape) == (B, H, Q, J)
++        and tuple(mask.shape) == (B, J)
++        and all(t.stride(-1) == 1 for t in (q, k, v, g))
++    )
++
++
++def atom_attention(q, k, v, bias, mask, g, inf: float):
++    """Return ``g * softmax(q k^T / sqrt(32) + bias + (1 - mask) * -inf) v`` as (B, Q, H, 32)."""
++    B, Q, H, _ = q.shape
++    J = k.shape[1]
++    out = torch.empty((B, Q, H, 32), device=q.device, dtype=torch.float32)
++    P = [
++        Q, J, H,
++        *q.stride()[:3], *k.stride()[:3], *v.stride()[:3],
++        *bias.stride(), *mask.stride(), *g.stride()[:3],
++    ]
++    _lib().atom_attn(
++        q, k, v, bias, mask, g, out, P, float(inf),
++        threads=((Q + 31) // 32 * 128, H, B), group_size=(128, 1, 1),
++    )
++    return out
+diff --git a/src/boltz/model/modules/encodersv2.py b/src/boltz/model/modules/encodersv2.py
+index 70641b3..7a96506 100644
+--- a/src/boltz/model/modules/encodersv2.py
++++ b/src/boltz/model/modules/encodersv2.py
+@@ -467,16 +467,16 @@ class AtomAttentionEncoder(Module):
+ 
+         if self.structure_prediction:
+             # only here the multiplicity kicks in because we use the different positions r
+-            q = q.repeat_interleave(multiplicity, 0)
++            q = (q if multiplicity == 1 else q.repeat_interleave(multiplicity, 0))
+             r_to_q = self.r_to_q_trans(r)
+             q = q + r_to_q
+ 
+         c = (
+-            c.repeat_interleave(multiplicity, 0)
++            (c if multiplicity == 1 else c.repeat_interleave(multiplicity, 0))
+             if conditioning_cache is None
+             else conditioning_cache.repeat_conditioning(c, multiplicity)
+         )
+-        atom_mask = atom_mask.repeat_interleave(multiplicity, 0)
++        atom_mask = (atom_mask if multiplicity == 1 else atom_mask.repeat_interleave(multiplicity, 0))
+ 
+         q = self.atom_encoder(
+             q=q,
+@@ -491,7 +491,7 @@ class AtomAttentionEncoder(Module):
+         with torch.autocast(q.device.type, enabled=False):
+             q_to_a = self.atom_to_token_trans(q).float()
+             atom_to_token = feats["atom_to_token"].float()
+-            atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0)
++            atom_to_token = (atom_to_token if multiplicity == 1 else atom_to_token.repeat_interleave(multiplicity, 0))
+             atom_to_token_mean = atom_to_token / (
+                 atom_to_token.sum(dim=1, keepdim=True) + 1e-6
+             )
+@@ -554,14 +554,14 @@ class AtomAttentionDecoder(Module):
+     ):
+         with torch.autocast(a.device.type, enabled=False):
+             atom_to_token = feats["atom_to_token"].float()
+-            atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0)
++            atom_to_token = (atom_to_token if multiplicity == 1 else atom_to_token.repeat_interleave(multiplicity, 0))
+ 
+             a_to_q = self.a_to_q_trans(a.float())
+             a_to_q = torch.bmm(atom_to_token, a_to_q)
+ 
+         q = q + a_to_q.to(q)
+         atom_mask = feats["atom_pad_mask"]  # Bool['b m'],
+-        atom_mask = atom_mask.repeat_interleave(multiplicity, 0)
++        atom_mask = (atom_mask if multiplicity == 1 else atom_mask.repeat_interleave(multiplicity, 0))
+ 
+         q = self.atom_decoder(
+             q=q,
+diff --git a/src/boltz/model/modules/transformersv2.py b/src/boltz/model/modules/transformersv2.py
+index 24b921a..a921403 100644
+--- a/src/boltz/model/modules/transformersv2.py
++++ b/src/boltz/model/modules/transformersv2.py
+@@ -275,7 +275,7 @@ class AtomTransformer(Module):
+         q = q.view((B * NW, W, -1))
+         c = c.view((B * NW, W, -1))
+         mask = mask.view(B * NW, W)
+-        bias = bias.repeat_interleave(multiplicity, 0)
++        bias = (bias if multiplicity == 1 else bias.repeat_interleave(multiplicity, 0))
+         bias = bias.view((bias.shape[0] * NW, W, H, -1))
+ 
+         to_keys_new = lambda x: to_keys(x.view(B, NW * W, -1)).view(B * NW, H, -1)
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index 93fb300..c3642b8 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -243,13 +243,14 @@
+     "model/fast_load.py": "e43c9c373aaaee685e23f1e5450b15ffd67c243a3a0956b6cd58e34edca2b49d",
+     "model/layers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/attention.py": "db5e82121daacd1865999aa8ce6357596454f24a76c8f82f090cf87274bdd3d1",
+-    "model/layers/attentionv2.py": "2d977e8d1a6c0869846be73db280a2b09fbd4f56574846e876d68b7e7ca9ec80",
++    "model/layers/attentionv2.py": "c7a8305197de7527bede06b9b78c366b3e3865455d4244c84051a594ac97ce13",
+     "model/layers/confidence_utils.py": "afa36d9976ea5f4c33257914e84c06ea213fa1d66c16b74e5a49350ec69e284b",
+     "model/layers/denoiser_inference.py": "629f51038c8b2518b074f4efa8dfff13319d25f09d671975610fd0bab8e1b95d",
+     "model/layers/dropout.py": "cb22161a9683a8d9d16866f4fd3d1ece2cce663e2e4ed738bcd3bd23f47a77b6",
+     "model/layers/flashpairformer.py": "7f10dcf12df9e63e043b8e2d38803666ec7519489c1161bb12544da7e388cc3e",
+     "model/layers/fused_diffusion_transformer.py": "876d4c9411c1f16c4d528407d856013450110dfc7fa867c52ab77f4e389e0834",
+     "model/layers/initialize.py": "803748c97af60dbb0e19282a2508ba0205a4a9dcb3764e12357a933f0f36d964",
++    "model/layers/mps_atom_attention.py": "86c955e39095915698db193308ab99a8ca8db7816bbb641eed75f63af77b8cf9",
+     "model/layers/mps_gemm.py": "02d3fd9bcffe408daac7579420ad743f2f30e305dd702db2bdd7b10aa2e69afa",
+     "model/layers/mps_linalg.py": "5733ce811d50d7864294ae72a6451a8db0081c348de3c7bee413a31dd0281a18",
+     "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+@@ -289,9 +290,9 @@
+     "model/modules/diffusion_conditioning.py": "6500f3bd894c27d072581810be5548250eba18f1e400af637d554aebc20ce719",
+     "model/modules/diffusionv2.py": "92a5ca89148084ba0535dbdf280ef73e3d19b86e69c131f1fdc6c442cbb9e020",
+     "model/modules/encoders.py": "cd7410792cd48dfdf28294bf7ab017584a7193cfbad94f0259c0bf5d357db276",
+-    "model/modules/encodersv2.py": "371f12011ac0ad1597feff40ef3edef6fbf5c27942fd427c38f64862e15f2e98",
++    "model/modules/encodersv2.py": "c3ca5ce57ce683b02226c47eed1967b8ed628205a4d23e1b54e22eaf679219b1",
+     "model/modules/transformers.py": "3043a223826cf598866ed35511b59c9ea2437e33d87f64cb77c9eaa065966251",
+-    "model/modules/transformersv2.py": "ca43adc9cba1a20c736b75a68df0cf07af21a382ee353db14997170f2484424d",
++    "model/modules/transformersv2.py": "3c255df2a27feed52691cc52de20927b70b3b674303fafed3cb9eafc687b573b",
+     "model/modules/trunk.py": "14a21422cb4b9abc7324c5528bea9b5f7d609c63c14fcccf899dfa80d6d2df93",
+     "model/modules/trunkv2.py": "b1b2b0ad027d2bdd2566a2f52d0d3419d24199b1519bdf62861fbcf90dcc630d",
+     "model/modules/utils.py": "9752c1ad82549c9cf2638c484f576ce411436130cd1d43265362be38b46bf0f8",
+diff --git a/tests/model/layers/test_mps_atom_attention.py b/tests/model/layers/test_mps_atom_attention.py
+new file mode 100644
+index 0000000..c1cb969
+--- /dev/null
++++ b/tests/model/layers/test_mps_atom_attention.py
+@@ -0,0 +1,44 @@
++"""Fused windowed atom attention on MPS matches the einsum path of AttentionPairBias."""
++
++import pytest
++import torch
++
++from boltz.model.layers import mps_atom_attention
++from boltz.model.layers.attentionv2 import AttentionPairBias
++
++pytestmark = [
++    pytest.mark.mps,
++    pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
++]
++
++
++def _run(layer, s, z, mask, k_in, monkeypatch, flag):
++    monkeypatch.setenv(mps_atom_attention.ENV_VAR, flag)
++    with torch.no_grad():
++        return layer(s=s, z=z, mask=mask, k_in=k_in)
++
++
++@pytest.mark.parametrize("nw", [3, 31])
++def test_matches_einsum_path(nw, monkeypatch):
++    torch.manual_seed(0)
++    layer = AttentionPairBias(c_s=128, num_heads=4, compute_pair_bias=False).to("mps")
++    s = torch.randn(nw, 32, 128, device="mps")
++    k_in = torch.randn(nw, 128, 128, device="mps")
++    z = torch.randn(nw, 32, 128, 4, device="mps")
++    mask = (torch.rand(nw, 128, device="mps") > 0.2).float()
++    mask[0] = 0  # fully padded window
++    calls = []
++    orig = mps_atom_attention.atom_attention
++    monkeypatch.setattr(mps_atom_attention, "atom_attention", lambda *a: calls.append(1) or orig(*a))
++    fused = _run(layer, s, z, mask, k_in, monkeypatch, "1")
++    assert calls
++    ref = _run(layer, s, z, mask, k_in, monkeypatch, "0")
++    assert len(calls) == 1
++    torch.testing.assert_close(fused, ref, rtol=0, atol=1e-5)
++
++
++def test_not_used_for_self_attention(monkeypatch):
++    layer = AttentionPairBias(c_s=128, num_heads=4, compute_pair_bias=False).to("mps")
++    s = torch.randn(2, 32, 128, device="mps")
++    monkeypatch.setattr(mps_atom_attention, "atom_attention", lambda *a: pytest.fail("used"))
++    _run(layer, s, torch.randn(2, 32, 32, 4, device="mps"), torch.ones(2, 32, device="mps"), s, monkeypatch, "1")
+-- 
+2.50.1 (Apple Git-155)
+

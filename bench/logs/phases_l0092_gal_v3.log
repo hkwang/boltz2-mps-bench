@@ -1,0 +1,116 @@
+Running on Apple Silicon GPU (MPS).
+Seed set to 0
+Checking input data.
+All inputs are already processed.
+Processing 0 inputs with 0 threads.
+0it [00:00, ?it/s]0it [00:00, ?it/s]
+Found 1 existing predictions, will override.
+Warning: 1 input(s) have stereocentres, in ligands or modified residues: l0092_gal. Stereochemistry is only enforced with --use_potentials. Without it, predictions often have inverted or flattened stereocentres, and the confidence scores do not reveal this. Consider re-running with --use_potentials.
+Running structure prediction for 1 input.
+Using bfloat16 Automatic Mixed Precision (AMP)
+GPU available: True (mps), used: True
+TPU available: False, using: 0 TPU cores
+/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/pytorch_lightning/trainer/connectors/logger_connector/logger_connector.py:76: Starting from v1.9.0, `tensorboardX` has been removed as a dependency of the `pytorch_lightning` package, due to potential conflicts with other packages in the ML ecosystem. For this reason, `logger=True` will use `CSVLogger` as the default logger, unless the `tensorboard` or `tensorboardX` packages are found. Please `pip install lightning[extra]` or one of them to enable TensorBoard support by default
+💡 Tip: For seamless cloud logging and experiment tracking, try installing [litlogger](https://pypi.org/project/litlogger/) to enable LitLogger, which logs metrics and artifacts automatically to the Lightning Experiments platform.
+💡 Tip: For seamless cloud uploads and versioning, try installing [litmodels](https://pypi.org/project/litmodels/) to enable LitModelCheckpoint, which syncs automatically with the Lightning model registry.
+/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/pytorch_lightning/utilities/_pytree.py:21: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/pytorch_lightning/trainer/connectors/data_connector.py:434: The 'predict_dataloader' does not have many workers which may be a bottleneck. Consider increasing the value of the `num_workers` argument` to `num_workers=17` in the `DataLoader` to improve performance.
+Predicting: |          | 0/? [00:00<?, ?it/s]Predicting: |          | 0/? [00:00<?, ?it/s]Predicting DataLoader 0:   0%|          | 0/1 [00:00<?, ?it/s]Predicting DataLoader 0: 100%|██████████| 1/1 [00:06<00:00,  0.16it/s]Number of failed examples: 0
+Predicting DataLoader 0: 100%|██████████| 1/1 [00:06<00:00,  0.16it/s]
+{
+ "timeline": [
+  [
+   "imports_done",
+   1.875
+  ],
+  [
+   "process_inputs:start",
+   2.096
+  ],
+  [
+   "process_inputs:end",
+   2.105
+  ],
+  [
+   "load_from_checkpoint:start",
+   2.107
+  ],
+  [
+   "load_state_dict:start",
+   3.167
+  ],
+  [
+   "load_state_dict:end",
+   3.265
+  ],
+  [
+   "load_from_checkpoint:end",
+   3.303
+  ],
+  [
+   "trainer_predict:start",
+   3.37
+  ],
+  [
+   "on_predict_start:start",
+   4.352
+  ],
+  [
+   "on_predict_start:end",
+   4.352
+  ],
+  [
+   "predict_step:start",
+   4.474
+  ],
+  [
+   "predict_step:end",
+   10.497
+  ],
+  [
+   "write_outputs:start",
+   10.497
+  ],
+  [
+   "write_outputs:end",
+   10.685
+  ],
+  [
+   "trainer_predict:end",
+   11.521
+  ],
+  [
+   "cli_return",
+   11.521
+  ]
+ ],
+ "phases": {
+  "load_checkpoint": 1.1960896670352668,
+  "input_embedder": 0.06570995796937495,
+  "msa_module": 1.3036637490731664,
+  "pairformer_module": 1.325993417063728,
+  "distogram_module": 0.0009107920341193676,
+  "diffusion_conditioning": 0.01418591703986749,
+  "score_model_calls": 2.5599788691615686,
+  "diffusion_sample": 3.0150840419810265,
+  "confidence_module": 0.22594783297972754,
+  "predict_step": 6.02315229101805
+ },
+ "phase_calls": {
+  "input_embedder": 1,
+  "msa_module": 4,
+  "pairformer_module": 4,
+  "distogram_module": 1,
+  "diffusion_conditioning": 1,
+  "score_model_calls": 200,
+  "diffusion_sample": 1,
+  "confidence_module": 1,
+  "predict_step": 1
+ },
+ "wall_cli": 9.645597541995812,
+ "exit": 0,
+ "peak_mps_driver_GiB": 4.1334991455078125,
+ "peak_mps_current_GiB": 2.6150119304656982,
+ "peak_rss_GiB": 4.4893798828125,
+ "torch": "2.15.0"
+}

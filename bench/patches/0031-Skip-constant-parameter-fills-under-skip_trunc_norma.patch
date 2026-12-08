@@ -1,0 +1,85 @@
+From ca28526df467a176f65bb783dcad835c7bc20556 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 06:08:02 -0800
+Subject: [PATCH 31/36] Skip constant parameter fills under
+ skip_trunc_normal_init (strict load overwrites them)
+
+final_init_/gating_init_/bias_init_* fill ~2 GB of freshly allocated weights
+(page faults) that the strict checkpoint load replaces; no RNG is involved.
+Parameters only. l0092 load 0.49 -> 0.46 s; CIF byte-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/model/layers/initialize.py | 19 +++++++++++++++++++
+ src/boltz/upstream/contract.json     |  2 +-
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/src/boltz/model/layers/initialize.py b/src/boltz/model/layers/initialize.py
+index 9622b06..abec7b3 100644
+--- a/src/boltz/model/layers/initialize.py
++++ b/src/boltz/model/layers/initialize.py
+@@ -99,22 +99,39 @@ def glorot_uniform_init_(weights):
+     torch.nn.init.xavier_uniform_(weights, gain=1)
+ 
+ 
++def _overwritten(t) -> bool:
++    """Constant fills of parameters are skipped under ``skip_trunc_normal_init``.
++
++    They draw no random numbers, and the strict load overwrites every
++    parameter; filling ~2 GB of fresh weights costs ~0.15 s in page faults.
++    """
++    return _skip_trunc_normal_init.get() and isinstance(t, torch.nn.Parameter)
++
++
+ def final_init_(weights):
++    if _overwritten(weights):
++        return
+     with torch.no_grad():
+         weights.fill_(0.0)
+ 
+ 
+ def gating_init_(weights):
++    if _overwritten(weights):
++        return
+     with torch.no_grad():
+         weights.fill_(0.0)
+ 
+ 
+ def bias_init_zero_(bias):
++    if _overwritten(bias):
++        return
+     with torch.no_grad():
+         bias.fill_(0.0)
+ 
+ 
+ def bias_init_one_(bias):
++    if _overwritten(bias):
++        return
+     with torch.no_grad():
+         bias.fill_(1.0)
+ 
+@@ -124,6 +141,8 @@ def normal_init_(weights):
+ 
+ 
+ def ipa_point_weights_init_(weights):
++    if _overwritten(weights):
++        return
+     with torch.no_grad():
+         softplus_inverse_1 = 0.541324854612918
+         weights.fill_(softplus_inverse_1)
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index 569f890..e881eb4 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -249,7 +249,7 @@
+     "model/layers/dropout.py": "cb22161a9683a8d9d16866f4fd3d1ece2cce663e2e4ed738bcd3bd23f47a77b6",
+     "model/layers/flashpairformer.py": "7f10dcf12df9e63e043b8e2d38803666ec7519489c1161bb12544da7e388cc3e",
+     "model/layers/fused_diffusion_transformer.py": "51aa8b1466b52c4472b66d4a6d7a2881b879a4e1ebfd472ea04a00409bf8c67e",
+-    "model/layers/initialize.py": "803748c97af60dbb0e19282a2508ba0205a4a9dcb3764e12357a933f0f36d964",
++    "model/layers/initialize.py": "193958ecf1975453a50caec823bda0d0597ba3a35a2535f87283782368453f49",
+     "model/layers/mps_atom_attention.py": "86c955e39095915698db193308ab99a8ca8db7816bbb641eed75f63af77b8cf9",
+     "model/layers/mps_gemm.py": "02d3fd9bcffe408daac7579420ad743f2f30e305dd702db2bdd7b10aa2e69afa",
+     "model/layers/mps_linalg.py": "5733ce811d50d7864294ae72a6451a8db0081c348de3c7bee413a31dd0281a18",
+-- 
+2.50.1 (Apple Git-155)
+

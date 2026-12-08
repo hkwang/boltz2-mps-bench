@@ -1,0 +1,136 @@
+From f99216666575a92a75241966e10b0f2674f24e67 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Sun, 6 Dec 2026 10:33:07 -0800
+Subject: [PATCH 05/36] Reassociated outer product mean for shallow MSAs
+ (inference)
+
+For MSA depth <= 32 (e.g. single-sequence inputs), fold proj_o into one side
+before contracting over (sequence, channel): no [N, N, c_hidden^2]
+intermediate and ~0.6 GFLOP instead of ~20 GFLOP per layer at 274 tokens.
+Same function up to reassociation (<=5e-7 in tests).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/model/layers/outer_product_mean.py  | 33 +++++++++++++++++++
+ tests/model/layers/test_msa_inference.py      | 10 ++++++
+ .../layers/test_outer_product_mean_shallow.py | 32 ++++++++++++++++++
+ 3 files changed, 75 insertions(+)
+ create mode 100644 tests/model/layers/test_outer_product_mean_shallow.py
+
+diff --git a/src/boltz/model/layers/outer_product_mean.py b/src/boltz/model/layers/outer_product_mean.py
+index 240e551..dc16bd4 100644
+--- a/src/boltz/model/layers/outer_product_mean.py
++++ b/src/boltz/model/layers/outer_product_mean.py
+@@ -5,6 +5,13 @@ import boltz.model.layers.initialize as init
+ from boltz.model.layers import msa_inference
+ 
+ 
++# For shallow MSAs (e.g. single-sequence inputs) it is cheaper to fold proj_o
++# into one side before contracting over (sequence, channel): ~0.69 vs
++# ~0.15 GFLOP per sequence plus a fixed ~20 GFLOP projection at 274 tokens,
++# and no [N, N, c_hidden**2] intermediate. The crossover is near 37 sequences.
++SHALLOW_MSA_MAX_DEPTH = 32
++
++
+ class OuterProductMean(nn.Module):
+     """Outer product mean layer."""
+ 
+@@ -60,6 +67,9 @@ class OuterProductMean(nn.Module):
+         b = self.proj_b(projected_m) * mask
+         del projected_m
+ 
++        if not self.training and a.shape[1] <= SHALLOW_MSA_MAX_DEPTH:
++            return self._shallow_forward(a, b, raw_mask, m.dtype)
++
+         # Compute outer product mean
+         if chunk_size is not None and not self.training:
+             out_dtype = m.dtype
+@@ -114,3 +124,26 @@ class OuterProductMean(nn.Module):
+             # Project to output
+             z = self.proj_o(z.to(m))
+             return z
++
++    def _shallow_forward(
++        self, a: Tensor, b: Tensor, raw_mask: Tensor, out_dtype: torch.dtype
++    ) -> Tensor:
++        """Reassociated outer product mean for few MSA rows (inference only).
++
++        out[i,j,e] = (sum_{s,c} a[s,i,c] * sum_d W[e,c,d] b[s,j,d]) / n[i,j] + bias,
++        the same function as the dense path up to floating-point reassociation.
++        """
++        B, S, N, C = a.shape
++        E = self.proj_o.out_features
++        with torch.autocast(a.device.type, enabled=False):
++            a = a.float()
++            w = self.proj_o.weight.float().view(E, C, C)  # [e, c, d]
++            bw = torch.einsum("bsjd,ecd->bscje", b.float(), w)  # [B, S, C, N, E]
++            out = torch.bmm(
++                a.permute(0, 2, 1, 3).reshape(B, N, S * C),
++                bw.reshape(B, S * C, N * E),
++            ).view(B, N, N, E)
++            mask = raw_mask.float()
++            num = torch.einsum("bsi,bsj->bij", mask, mask).clamp(min=1)
++            out = out / num.unsqueeze(-1) + self.proj_o.bias.float()
++        return out.to(out_dtype)
+diff --git a/tests/model/layers/test_msa_inference.py b/tests/model/layers/test_msa_inference.py
+index 7bf7894..029e844 100644
+--- a/tests/model/layers/test_msa_inference.py
++++ b/tests/model/layers/test_msa_inference.py
+@@ -11,6 +11,16 @@ from boltz.model.layers.outer_product_mean import OuterProductMean
+ from boltz.model.layers.pair_averaging import PairWeightedAveraging
+ from boltz.model.layers.transition import Transition
+ 
++
++@pytest.fixture(autouse=True)
++def _dense_outer_product_mean(monkeypatch):
++    """These tests exercise the chunked/dense OPM reuse machinery with small
++    MSAs, which would otherwise take the shallow-MSA reassociated path."""
++    import boltz.model.layers.outer_product_mean as opm
++
++    monkeypatch.setattr(opm, "SHALLOW_MSA_MAX_DEPTH", -1)
++
++
+ DEVICES = [
+     "cpu",
+     pytest.param(
+diff --git a/tests/model/layers/test_outer_product_mean_shallow.py b/tests/model/layers/test_outer_product_mean_shallow.py
+new file mode 100644
+index 0000000..72f83eb
+--- /dev/null
++++ b/tests/model/layers/test_outer_product_mean_shallow.py
+@@ -0,0 +1,32 @@
++"""The shallow-MSA outer product mean matches the dense and chunked paths."""
++
++import pytest
++import torch
++
++import boltz.model.layers.outer_product_mean as opm
++
++
++@pytest.mark.parametrize("depth", [1, 4, 32])
++@pytest.mark.parametrize("chunk_size", [None, 4])
++def test_shallow_matches_dense(depth, chunk_size, monkeypatch):
++    torch.manual_seed(0)
++    layer = opm.OuterProductMean(64, 32, 128).eval()
++    with torch.no_grad():
++        for p in layer.parameters():
++            p.normal_(0, 0.05)
++    m = torch.randn(1, depth, 37, 64)
++    mask = (torch.rand(1, depth, 37) > 0.2).float()
++    with torch.no_grad():
++        fast = layer(m, mask, chunk_size)
++        monkeypatch.setattr(opm, "SHALLOW_MSA_MAX_DEPTH", -1)
++        ref = layer(m, mask, chunk_size)
++    torch.testing.assert_close(fast, ref, rtol=1e-5, atol=1e-6)
++
++
++def test_deep_msa_uses_dense_path(monkeypatch):
++    layer = opm.OuterProductMean(16, 8, 16).eval()
++    called = []
++    monkeypatch.setattr(layer, "_shallow_forward", lambda *a: called.append(1))
++    with torch.no_grad():
++        layer(torch.randn(1, opm.SHALLOW_MSA_MAX_DEPTH + 1, 5, 16), torch.ones(1, opm.SHALLOW_MSA_MAX_DEPTH + 1, 5))
++    assert not called
+-- 
+2.50.1 (Apple Git-155)
+

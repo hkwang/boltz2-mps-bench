@@ -1,0 +1,222 @@
+From 9bb047ad644f1e503bb7a17a372c2744e10e362c Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 00:02:58 -0800
+Subject: [PATCH 16/36] MPS split kernels: simdgroup-per-row LayerNorm; skip lo
+ halves with TERMS=1
+
+- ln_split128: one simdgroup per 128-wide row with float4 loads (0.62 -> 0.36 ms
+  for a 274x274 pair tensor); fp32-path predictions unchanged to 3e-5 A.
+- With BOLTZ_MPS_SPLIT_TERMS=1 the producers no longer write the unused lo
+  halves.
+- Test: single-product mode agrees with fp32 at fp16 level for every module.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/model/layers/mps_split_gemm.py      | 47 +++++++++++++++----
+ .../layers/triangular_attention/mps_kernel.py |  6 +--
+ src/boltz/upstream/contract.json              |  4 +-
+ tests/model/layers/test_mps_split_gemm.py     | 25 ++++++++++
+ 4 files changed, 68 insertions(+), 14 deletions(-)
+
+diff --git a/src/boltz/model/layers/mps_split_gemm.py b/src/boltz/model/layers/mps_split_gemm.py
+index c976a79..85aeb3a 100644
+--- a/src/boltz/model/layers/mps_split_gemm.py
++++ b/src/boltz/model/layers/mps_split_gemm.py
+@@ -82,11 +82,33 @@ kernel void ln_split(device const float* x [[buffer(0)]], device const float* w
+         int c = tid + e * LN_TG;
+         if (c < D) {
+             float y = (v[e] - mean) * rstd * w[c] + b[c];
+-            half h = half(y); long o = (long)row * D + c; hi[o] = h; lo[o] = half(y - float(h));
++            half h = half(y); long o = (long)row * D + c; hi[o] = h; if (P[7]) lo[o] = half(y - float(h));
+         }
+     }
+ }
+ 
++
++// LayerNorm for D == 128: one simdgroup per row (4 floats per lane), 8 rows per threadgroup. P as ln_split.
++kernel void ln_split128(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
++                        device const float* b [[buffer(2)]], device half* hi [[buffer(3)]],
++                        device half* lo [[buffer(4)]], constant long* P [[buffer(5)]],
++                        constant float& eps [[buffer(6)]],
++                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
++                        ushort lane [[thread_index_in_simdgroup]]) {
++    const long row = (long)tg * 8 + sg;
++    const long R = P[3] * P[4];
++    if (row >= R) return;
++    const long a = row / P[3], bb = row - a * P[3];
++    const float4 v = *(device const float4*)(x + a * P[1] + bb * P[2] + lane * 4);
++    const float mean = simd_sum(v.x + v.y + v.z + v.w) * (1.0f / 128.0f);
++    const float4 d = v - mean;
++    const float rstd = rsqrt(simd_sum(dot(d, d)) * (1.0f / 128.0f) + eps);
++    const float4 y = d * rstd * *(device const float4*)(w + lane * 4) + *(device const float4*)(b + lane * 4);
++    const half4 h = half4(y);
++    *(device half4*)(hi + row * 128 + lane * 4) = h;
++    if (P[7]) *(device half4*)(lo + row * 128 + lane * 4) = half4(y - float4(h));
++}
++
+ // Y[M, N] = X W^T (+ bias), X and W split. P: 0 M, 1 N, 2 K, 3 has_bias, 4 T (row transpose, 0 = off), 5 add residual Rz
+ template <int BM, int BN>
+ kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
+@@ -150,7 +172,7 @@ kernel void gemm_swiglu_split(device half* Xh [[buffer(0)]], device half* Xl [[b
+             if (n < F && m < M) {
+                 const float a = c1[i];
+                 const float y = (a / (1.0f + exp(-a))) * c2[i];
+-                half h = half(y); long o = (long)m * F + n; Hh[o] = h; Hl[o] = half(y - float(h));
++                half h = half(y); long o = (long)m * F + n; Hh[o] = h; if (P[7]) Hl[o] = half(y - float(h));
+             }
+         }
+     }
+@@ -188,7 +210,7 @@ kernel void gate_in_cm(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
+             const int m = x0 + idx[0], n = w0 + idx[1];
+             if (n < F && m < M) {
+                 const float y = cp[i] * (1.0f / (1.0f + exp(-cg[i]))) * mask[m];
+-                half h = half(y); long o = (long)n * M + m; Gh[o] = h; Gl[o] = half(y - float(h));
++                half h = half(y); long o = (long)n * M + m; Gh[o] = h; if (P[7]) Gl[o] = half(y - float(h));
+             }
+         }
+     }
+@@ -231,9 +253,10 @@ template [[host_name("tri_contract_in")]] kernel void tri_contract<true, false>(
+ // LayerNorm of a channel-major fp32 [128][R] into row-major split [R][128]; 32 rows per threadgroup of 128.
+ kernel void ln_cm_split(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                         device const float* b [[buffer(2)]], device half* hi [[buffer(3)]],
+-                        device half* lo [[buffer(4)]], constant long& R [[buffer(5)]], constant float& eps [[buffer(6)]],
++                        device half* lo [[buffer(4)]], constant long* P [[buffer(5)]], constant float& eps [[buffer(6)]],
+                         uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+     threadgroup float sh[128][33];
++    const long R = P[0];
+     const long r0 = (long)tg * 32;
+     for (int e = 0; e < 32; ++e) {
+         int idx = e * 128 + tid, c = idx >> 5, r = idx & 31;
+@@ -255,7 +278,7 @@ kernel void ln_cm_split(device const float* x [[buffer(0)]], device const float*
+         int idx = e * 128 + tid, rr = idx >> 7, c = idx & 127;
+         if (r0 + rr < R) {
+             float y = sh[c][rr] * w[c] + b[c];
+-            half h = half(y); long o = (r0 + rr) * 128 + c; hi[o] = h; lo[o] = half(y - float(h));
++            half h = half(y); long o = (r0 + rr) * 128 + c; hi[o] = h; if (P[7]) lo[o] = half(y - float(h));
+         }
+     }
+ }
+@@ -386,8 +409,12 @@ def ln_split(x2: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: fl
+     R = A * Bn
+     hi = torch.empty((R, D), device=x2.device, dtype=torch.float16)
+     lo = torch.empty_like(hi)
+-    _lib().ln_split(x2, weight, bias, hi, lo, [D, x2.stride(0), x2.stride(1), Bn], float(eps),
+-                    threads=(R * 128, 1, 1), group_size=(128, 1, 1))
++    if D == 128 and x2.stride(0) % 4 == 0 and x2.stride(1) % 4 == 0 and x2.storage_offset() % 4 == 0:
++        _lib().ln_split128(x2, weight, bias, hi, lo, _p([D, x2.stride(0), x2.stride(1), Bn, A]), float(eps),
++                           threads=(((R + 7) // 8) * 256, 1, 1), group_size=(256, 1, 1))
++    else:
++        _lib().ln_split(x2, weight, bias, hi, lo, _p([D, x2.stride(0), x2.stride(1), Bn]), float(eps),
++                        threads=(R * 128, 1, 1), group_size=(128, 1, 1))
+     return hi, lo
+ 
+ 
+@@ -478,7 +505,7 @@ def triangle_mult(module, x, mask, outgoing: bool, residual: bool = False):  # n
+     fn(gh, gl, c, _p([N, D]), threads=(t * 128, t, D), group_size=(128, 1, 1))
+     hs_h = torch.empty((R, D), device=x.device, dtype=torch.float16)
+     hs_l = torch.empty_like(hs_h)
+-    lib.ln_cm_split(c, module.norm_out.weight, module.norm_out.bias, hs_h, hs_l, R, float(module.norm_out.eps),
++    lib.ln_cm_split(c, module.norm_out.weight, module.norm_out.bias, hs_h, hs_l, _p([R]), float(module.norm_out.eps),
+                     threads=(((R + 31) // 32) * 128, 1, 1), group_size=(128, 1, 1))
+     wout = _split_cat(module, ("p_out", "g_out"))
+     y = torch.empty((R, D), device=x.device, dtype=torch.float32)
+@@ -521,7 +548,9 @@ def triangle_attention(module, x, mask, residual: bool = False):  # noqa: ANN001
+     tri_bias = y5[..., 4 * HD:].permute(0, 3, 1, 2).unsqueeze(1)
+     mask_bias = module.inf * (mv[..., :, None, None, :] - 1)
+     g = y5[..., 3 * HD:4 * HD].unflatten(-1, (H, Dh)).transpose(-2, -3)
+-    hh, hl = mps_kernel.tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting)
++    hh, hl = mps_kernel.tri_attention_gated_split(
++        q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting, write_lo=_p([])[7] == 1
++    )
+     hh, hl = hh.view(R, HD), hl.view(R, HD)
+     res = None
+     if residual:
+diff --git a/src/boltz/model/layers/triangular_attention/mps_kernel.py b/src/boltz/model/layers/triangular_attention/mps_kernel.py
+index e02f7ea..5051515 100644
+--- a/src/boltz/model/layers/triangular_attention/mps_kernel.py
++++ b/src/boltz/model/layers/triangular_attention/mps_kernel.py
+@@ -297,7 +297,7 @@ kernel void tri_attn(
+                 const long off = (orow - out) + c * 8;
+                 const half h0 = half(o0), h1 = half(o1);
+                 *(device half2*)((device half*)out + off) = half2(h0, h1);
+-                *(device half2*)(olo + off) = half2(half(o0 - float(h0)), half(o1 - float(h1)));
++                if (P[24]) *(device half2*)(olo + off) = half2(half(o0 - float(h0)), half(o1 - float(h1)));
+             } else {
+                 *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(o0), T(o1));
+             }
+@@ -424,7 +424,7 @@ def tri_attention_fused(q, k, v, mask_bias, tri_bias, cfg=None, out_layout="jh")
+     return out
+ 
+ 
+-def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=False):
++def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=False, write_lo=True):
+     """fp32 sigmoid(g) * attention, returned as split fp16 (hi, lo), each a contiguous [B, I, J, H*D] buffer.
+ 
+     q, k, v, g: fp32 [B, I, H, J, D] views (unit stride on D); biases as in tri_attention_fused.
+@@ -441,7 +441,7 @@ def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=Fal
+     lo = torch.empty_like(hi)
+     hv = (hi.transpose(1, 2) if transpose_out else hi).transpose(-2, -3)
+     s4 = lambda t: list(t.stride()[:4])
+-    P = [J, H, Jp, I] + s4(q) + s4(k) + s4(v) + s4(hv) + s4(g)
++    P = [J, H, Jp, I] + s4(q) + s4(k) + s4(v) + s4(hv) + s4(g) + [int(write_lo)]
+     nqb = (J + nsg * 8 - 1) // (nsg * 8)
+     _lib().tri_attn_gsplit_f32(q, k, v, mb, tb, hi, P, g, lo,
+                                threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index 1bc4772..df2bf92 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -252,7 +252,7 @@
+     "model/layers/mps_gemm.py": "14f5741bc65b89874ee4a9f158f4b843916db5737f6a47af2b2a1be9d38850f4",
+     "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+     "model/layers/mps_rowwise.py": "988391f40c3f4a6b9dc313c0364c6b3ac2284ac99772a57b0510b84e83c83c97",
+-    "model/layers/mps_split_gemm.py": "27f0755d65863c4bbc44c0ebf07668cded4f25999d8cf97bc46b3605a17da6e2",
++    "model/layers/mps_split_gemm.py": "a0cbaa90188ee5ca4661377927c4d1362e453a7dc19da9b86d37105b76ae0086",
+     "model/layers/msa_inference.py": "44767bae81851dd747616b517f9033bc343ac1070432e1cafffe0d6ccd92a670",
+     "model/layers/outer_product_mean.py": "4d69605d0f84850d4a751ab8248f0ad384b416d385254a76ea37f8123ecf6969",
+     "model/layers/pair_averaging.py": "5951251c8bd1dcefe34257cb97d6f827a88808b879c1122da15d53c7e52375a1",
+@@ -262,7 +262,7 @@
+     "model/layers/transition.py": "18ccc03c4a3424f926e1c59ffd0d6df99aa7785185fb33eb86b0294c98b048bf",
+     "model/layers/triangular_attention/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/triangular_attention/attention.py": "30e348adc4a453a059d975225594691b05550b175b312bd5a030288f52964c3b",
+-    "model/layers/triangular_attention/mps_kernel.py": "aac46abb87f40ce503fa6f6d7fdf176c93d79a4c46b0f57d7519ffcc4102b041",
++    "model/layers/triangular_attention/mps_kernel.py": "dfe578adb669d5b170731ade25500f5e39913efd8cf4e00c8fe3bedb6b91da8f",
+     "model/layers/triangular_attention/primitives.py": "2a93422a22243f6ec5dcebde20e0ed0656c8a6addf798352da48d5ae1a068265",
+     "model/layers/triangular_attention/utils.py": "7c69159e90b2bd49bc8baf008149df764a7c3548bce519452cf1261212ba29ed",
+     "model/layers/triangular_mult.py": "a99b314cd4509015b8437db0aef639711af37f5f3a1dcc0c7d577e844d04f2ac",
+diff --git a/tests/model/layers/test_mps_split_gemm.py b/tests/model/layers/test_mps_split_gemm.py
+index da49d74..ec7bf4b 100644
+--- a/tests/model/layers/test_mps_split_gemm.py
++++ b/tests/model/layers/test_mps_split_gemm.py
+@@ -130,3 +130,28 @@ def test_pairformer_layer_fused_residuals(seq, monkeypatch):
+             outs[flag + "rng"] = torch.rand(4, device="mps")  # same RNG consumption on both paths
+     assert _rel(outs["1"].cpu(), outs["0"].cpu()) < 2e-5
+     assert torch.equal(outs["0rng"], outs["1rng"])
++
++
++@pytest.mark.parametrize("which", ["transition", "mul_out", "mul_in", "att_start", "att_end"])
++def test_single_product_mode_close_to_fp32(which, monkeypatch):
++    """BOLTZ_MPS_SPLIT_TERMS=1 (fp16 operands, fp32 accumulation): fp16-level agreement, no lo reads."""
++    n = 50
++    mods = {
++        "transition": lambda: Transition(128, 512),
++        "mul_out": lambda: TriangleMultiplicationOutgoing(128),
++        "mul_in": lambda: TriangleMultiplicationIncoming(128),
++        "att_start": lambda: TriangleAttentionStartingNode(128, 32, 4, inf=1e9),
++        "att_end": lambda: TriangleAttentionEndingNode(128, 32, 4, inf=1e9),
++    }
++    m = _randomize(mods[which]()).to("mps").eval()
++    x = torch.randn(1, n, n, 128, device="mps")
++    mask = (torch.rand(1, n, n, device="mps") > 0.1).float()
++    args = (x,) if which == "transition" else (x, mask)
++    with torch.no_grad():
++        monkeypatch.setenv(mps_split_gemm.ENV_VAR, "0")
++        ref = m(*args)
++        monkeypatch.setenv(mps_split_gemm.ENV_VAR, "1")
++        monkeypatch.setenv(mps_split_gemm.TERMS_ENV_VAR, "1")
++        out = m(*args)
++    err = _rel(out.cpu(), ref.cpu())
++    assert 1e-6 < err < 5e-3, err  # visibly reduced precision, but fp16-level
+-- 
+2.50.1 (Apple Git-155)
+

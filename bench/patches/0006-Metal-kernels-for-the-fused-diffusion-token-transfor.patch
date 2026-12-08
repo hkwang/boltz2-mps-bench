@@ -1,0 +1,1035 @@
+From d4a5c07a5cd23ae0f52af53f103e9537bd9c532a Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Sun, 6 Dec 2026 14:02:10 -0800
+Subject: [PATCH 06/36] Metal kernels for the fused diffusion token transformer
+ on MPS
+
+- Token attention kernel (head dim 48) with fused sigmoid gate and
+  timestep-invariant bias prepared once per sampling run; q scale folded
+  into the projection weights.
+- Row-wise Metal kernels for AdaLN, residual+AdaLN and SwiGLU in the layer
+  loop.
+- Optional Metal 4 tensor-op GEMMs with fused epilogues
+  (BOLTZ_MPS_TENSOR_GEMM=1); opt-in because they are not yet faster than
+  MPS matmuls.
+- Refresh the integrated-source contract for the branch's fork files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../layers/fused_diffusion_transformer.py     | 202 ++++++++++++++---
+ src/boltz/model/layers/mps_gemm.py            | 210 ++++++++++++++++++
+ src/boltz/model/layers/mps_rowwise.py         | 176 +++++++++++++++
+ .../layers/triangular_attention/mps_kernel.py |  87 +++++++-
+ src/boltz/upstream/contract.json              |  22 +-
+ tests/model/layers/test_mps_token_kernels.py  | 117 ++++++++++
+ 6 files changed, 760 insertions(+), 54 deletions(-)
+ create mode 100644 src/boltz/model/layers/mps_gemm.py
+ create mode 100644 src/boltz/model/layers/mps_rowwise.py
+ create mode 100644 tests/model/layers/test_mps_token_kernels.py
+
+diff --git a/src/boltz/model/layers/fused_diffusion_transformer.py b/src/boltz/model/layers/fused_diffusion_transformer.py
+index 68b7f50..8500e53 100644
+--- a/src/boltz/model/layers/fused_diffusion_transformer.py
++++ b/src/boltz/model/layers/fused_diffusion_transformer.py
+@@ -34,6 +34,9 @@ import torch.nn.functional as F  # noqa: N812
+ from torch import Tensor
+ 
+ ENV_VAR = "BOLTZ_FUSED_DENOISER"  # off | fp32 | fp16 | bf16
++COMPILE_ENV_VAR = "BOLTZ_FUSED_DENOISER_COMPILE"  # experimental: torch.compile the layer loop
++ATTN_KERNEL_ENV_VAR = "BOLTZ_MPS_TOKEN_ATTN_KERNEL"  # MPS Metal attention kernel (default on)
++GEMM_ENV_VAR = "BOLTZ_MPS_TENSOR_GEMM"  # Metal tensor-op GEMMs in the fused loop (opt-in: =1)
+ _DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
+ 
+ 
+@@ -70,6 +73,17 @@ class FusedTokenTransformer:
+         self.mm_dtype = matmul_dtype
+         self._bias_key = None
+         self._bias = None
++        self._bias_n = None
++        self._compiled = None
++        w_dev = first.pair_bias_attn.proj_q.weight.device
++        # One Metal kernel per layer for attention (MPS, head dim 48): the 1/sqrt(d)
++        # scale is folded into the q projection and the bias is prepped once per run.
++        self.attn_kernel = (
++            w_dev.type == "mps"
++            and self.head_dim == 48
++            and os.environ.get(ATTN_KERNEL_ENV_VAR, "1").strip().lower() not in ("0", "off", "false")
++        )
++        q_scale = self.head_dim**-0.5 if self.attn_kernel else 1.0
+ 
+         wn, bn, wr, br = [], [], [], []
+         self.w_qkvg, self.b_qkvg, self.w_o, self.w_h, self.w_out = [], [], [], [], []
+@@ -88,9 +102,11 @@ class FusedTokenTransformer:
+                     wr.append(gate.weight)
+                     br.append(gate.bias)
+                 a = layer.pair_bias_attn
+-                self.w_qkvg.append(self._mm(torch.cat([a.proj_q.weight, a.proj_k.weight, a.proj_v.weight, a.proj_g.weight])))
++                self.w_qkvg.append(
++                    self._mm(torch.cat([a.proj_q.weight * q_scale, a.proj_k.weight, a.proj_v.weight, a.proj_g.weight]))
++                )
+                 zeros = torch.zeros_like(a.proj_q.bias)
+-                self.b_qkvg.append(self._mm(torch.cat([a.proj_q.bias, zeros, zeros, zeros])))
++                self.b_qkvg.append(self._mm(torch.cat([a.proj_q.bias * q_scale, zeros, zeros, zeros])))
+                 self.w_o.append(self._mm(a.proj_o.weight))
+                 tr = layer.transition
+                 self.w_h.append(self._mm(torch.cat([tr.swish_gate[0].weight, tr.a_to_b.weight])))
+@@ -114,44 +130,161 @@ class FusedTokenTransformer:
+         # call, so it cannot be the key). Inference tensors have no version
+         # counter; a weak reference avoids matching a reused address.
+         key = self._bias_key
+-        if key is None or key() is not bias or self._bias.shape[-1] != mask.shape[-1]:
++        if key is None or key() is not bias or self._bias_n != mask.shape[-1]:
+             B, N, M, D = bias.shape
+             L, H = self.num_layers, self.heads
+             b = bias.float().view(B, N, M, L, H).permute(3, 0, 4, 1, 2)
+-            b = b + ((1 - mask.float()) * -self.inf)[None, :, None, None, :]
+-            self._bias = b.reshape(L, B * H, N, M).contiguous()
++            key_mask = (1 - mask.float()) * -self.inf
++            if self.attn_kernel:
++                from boltz.model.layers.triangular_attention.mps_kernel import prep_token_bias
++
++                self._bias = prep_token_bias(b, key_mask)
++            else:
++                b = b + key_mask[None, :, None, None, :]
++                self._bias = b.reshape(L, B * H, N, M).contiguous()
+             self._bias_key = weakref.ref(bias)
++            self._bias_n = mask.shape[-1]
+         return self._bias
+ 
+     def __call__(self, a: Tensor, s: Tensor, bias: Tensor, mask: Tensor) -> Tensor:
+-        B, N, D = a.shape
+-        L, H, dh = self.num_layers, self.heads, self.head_dim
+         bm = self._bias_mask(bias, mask)
+-        a = a.float()
+-        s = s.float()
+-        sn = F.layer_norm(s, (D,), eps=self.s_eps)
+-        mod = self._lin(sn, self.w_sn, self.b_sn).float().view(B, N, L, 4, D)
+-        gates = torch.sigmoid(self._lin(s, self.w_sr, self.b_sr).float()).view(B, N, L, 2, D)
+-        scales = torch.sigmoid(mod[:, :, :, 0::2])  # attn AdaLN scale, transition AdaLN scale
+-        scale_h = 1.0 / (dh**0.5)
+-        inner = self.inner
+-        for i in range(L):
+-            x = F.layer_norm(a, (D,), eps=self.a_eps)
+-            b = torch.addcmul(mod[:, :, i, 1], scales[:, :, i, 0], x)
+-            qkvg = self._lin(b, self.w_qkvg[i], self.b_qkvg[i]).float().view(B, N, 4, H, dh)
+-            q = qkvg[:, :, 0].transpose(1, 2).reshape(B * H, N, dh)
+-            k = qkvg[:, :, 1].transpose(1, 2).reshape(B * H, N, dh)
+-            v = qkvg[:, :, 2].transpose(1, 2).reshape(B * H, N, dh)
+-            scores = torch.baddbmm(bm[i], q, k.transpose(1, 2), alpha=scale_h)
+-            o = torch.bmm(scores.softmax(dim=-1), v).view(B, H, N, dh).transpose(1, 2).reshape(B, N, D)
+-            o = torch.sigmoid(qkvg[:, :, 3].reshape(B, N, D)) * o
+-            a = torch.addcmul(a, gates[:, :, i, 0], self._lin(o, self.w_o[i]).float())
+-            x = F.layer_norm(a, (D,), eps=self.a_eps)
+-            b = torch.addcmul(mod[:, :, i, 3], scales[:, :, i, 1], x)
+-            h = self._lin(b, self.w_h[i])
+-            u = h[..., :inner] * F.silu(h[..., inner : 2 * inner]) * h[..., 2 * inner :]
+-            a = torch.addcmul(a, gates[:, :, i, 1], self._lin(u, self.w_out[i]).float())
+-        return a
++        if self._compiled is not None:
++            return self._compiled(self._weights(), a, s, bm)
++        if self.attn_kernel:
++            return _layers_metal(self._meta(), self._weights(), a, s, bm)
++        return _layers(self._meta(), self._weights(), a, s, bm)
++
++    def _meta(self) -> tuple:
++        return (
++            self.num_layers, self.heads, self.head_dim, self.a_eps, self.s_eps, self.inner, self.mm_dtype,
++            self.attn_kernel,
++        )
++
++    def _weights(self) -> tuple:
++        return (self.w_sn, self.b_sn, self.w_sr, self.b_sr, self.w_qkvg, self.b_qkvg, self.w_o, self.w_h, self.w_out)
++
++    def enable_compile(self) -> None:
++        """torch.compile the layer loop (static shapes; MPS Metal buffer cap)."""
++        meta = self._meta()
++        fn = torch.compile(
++            lambda w, a, s, bm: _layers(meta, w, a, s, bm),
++            dynamic=False,
++            options={"max_fusion_unique_io_buffers": 24},
++        )
++        self._compiled = fn
++
++
++def _layers(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: Tensor) -> Tensor:
++    L, H, dh, a_eps, s_eps, inner, mm, attn_kernel = meta
++    w_sn, b_sn, w_sr, b_sr, w_qkvg, b_qkvg, w_o, w_h, w_out = w
++    B, N, D = a.shape
++
++    def lin(x: Tensor, wt: Tensor, bias: Optional[Tensor] = None) -> Tensor:
++        return F.linear(x.to(mm), wt, bias)
++
++    a = a.float()
++    s = s.float()
++    sn = F.layer_norm(s, (D,), eps=s_eps)
++    mod = lin(sn, w_sn, b_sn).float().view(B, N, L, 4, D)
++    gates = torch.sigmoid(lin(s, w_sr, b_sr).float()).view(B, N, L, 2, D)
++    scales = torch.sigmoid(mod[:, :, :, 0::2])  # attn AdaLN scale, transition AdaLN scale
++    for i in range(L):
++        x = F.layer_norm(a, (D,), eps=a_eps)
++        b = torch.addcmul(mod[:, :, i, 1], scales[:, :, i, 0], x)
++        if attn_kernel:
++            qkvg = lin(b, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
++            tb, mb = bm
++            o = _token_attention(qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2], qkvg[:, :, 3], mb, tb[i])
++            a = torch.addcmul(a, gates[:, :, i, 0], lin(o.view(B, N, D), w_o[i]).float())
++        else:
++            qkvg = lin(b, w_qkvg[i], b_qkvg[i]).float().view(B, N, 4, H, dh)
++            a = _attention_block(a, qkvg, bm[i], gates[:, :, i, 0], w_o[i], lin, B, N, D, H, dh)
++        x = F.layer_norm(a, (D,), eps=a_eps)
++        b = torch.addcmul(mod[:, :, i, 3], scales[:, :, i, 1], x)
++        h = lin(b, w_h[i])
++        u = h[..., :inner] * F.silu(h[..., inner : 2 * inner]) * h[..., 2 * inner :]
++        a = torch.addcmul(a, gates[:, :, i, 1], lin(u, w_out[i]).float())
++    return a
++
++
++def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Tensor:
++    """The layer loop as Metal kernels (MPS).
++
++    Per layer: qkvg projection, fused attention (+ output gate), output projection with
++    the gated residual update fused in, LayerNorm + AdaLN, SwiGLU transition projection
++    (three matmuls + activation in one kernel), output projection + residual, LayerNorm +
++    AdaLN for the next layer. With fp16/bf16 matmuls every step is a compile_shader kernel
++    (Metal tensor-op GEMMs); with fp32 the projections use PyTorch matmuls.
++    """
++    from boltz.model.layers import mps_gemm
++    from boltz.model.layers.mps_rowwise import ln_mod, resid_ln_mod, swiglu
++    from boltz.model.layers.triangular_attention.mps_kernel import token_attention
++
++    L, H, dh, a_eps, s_eps, inner, mm, _ = meta
++    w_sn, b_sn, w_sr, b_sr, w_qkvg, b_qkvg, w_o, w_h, w_out = w
++    B, N, D = a.shape
++    tb, mb = bm
++    gemm = mps_gemm.supported(mm) and _gemm_ok()
++    a = a.float().contiguous().clone()
++    s = s.float()
++    sn = F.layer_norm(s, (D,), eps=s_eps)
++    mod = F.linear(sn.to(mm), w_sn, b_sn).float().view(B, N, L, 4, D)
++    gates = torch.sigmoid(F.linear(s.to(mm), w_sr, b_sr).float()).view(B, N, L, 2, D)
++    scales = torch.sigmoid(mod[:, :, :, 0::2]).contiguous()  # [B, N, L, 2, D]
++    x = ln_mod(a, mod[:, :, 0, 1], scales[:, :, 0, 0], a_eps, mm)
++    for i in range(L):
++        if gemm:
++            qkvg = mps_gemm.linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
++        else:
++            qkvg = F.linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
++        o = token_attention(qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2], qkvg[:, :, 3], mb, tb[i]).view(B, N, D)
++        if gemm:
++            mps_gemm.linear_residual(o, w_o[i], a, gates[:, :, i, 0])
++            x = ln_mod(a, mod[:, :, i, 3], scales[:, :, i, 1], a_eps, mm)
++            mps_gemm.linear_residual(mps_gemm.linear_swiglu(x, w_h[i]), w_out[i], a, gates[:, :, i, 1])
++            if i + 1 < L:
++                x = ln_mod(a, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps, mm)
++            continue
++        y = F.linear(o, w_o[i])
++        x = resid_ln_mod(a, gates[:, :, i, 0], y, mod[:, :, i, 3], scales[:, :, i, 1], a_eps)
++        y = F.linear(swiglu(F.linear(x, w_h[i])), w_out[i])
++        if i + 1 < L:
++            x = resid_ln_mod(a, gates[:, :, i, 1], y, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps)
++        else:
++            a = torch.addcmul(a, gates[:, :, i, 1], y.float())
++    return a
++
++
++_GEMM_OK = None
++
++
++def _gemm_ok() -> bool:
++    """Metal tensor-op GEMMs: opt-in (not yet faster than MPS matmuls), and only if this OS can compile them."""
++    global _GEMM_OK
++    if os.environ.get(GEMM_ENV_VAR, "0").strip().lower() not in ("1", "on", "true"):
++        return False
++    if _GEMM_OK is None:
++        from boltz.model.layers import mps_gemm
++
++        _GEMM_OK = mps_gemm.available()
++    return _GEMM_OK
++
++
++def _token_attention(q, k, v, g, mb, tb):  # noqa: ANN001, ANN202
++    from boltz.model.layers.triangular_attention.mps_kernel import token_attention
++
++    return token_attention(q, k, v, g, mb, tb)
++
++
++def _attention_block(a, qkvg, bm, gate, w_o, lin, B, N, D, H, dh):  # noqa: ANN001, ANN202, N803
++    """Gated pair-bias attention + residual update with PyTorch ops (fp32 scores)."""
++    q = qkvg[:, :, 0].transpose(1, 2).reshape(B * H, N, dh)
++    k = qkvg[:, :, 1].transpose(1, 2).reshape(B * H, N, dh)
++    v = qkvg[:, :, 2].transpose(1, 2).reshape(B * H, N, dh)
++    scores = torch.baddbmm(bm, q, k.transpose(1, 2), alpha=1.0 / (dh**0.5))
++    o = torch.bmm(scores.softmax(dim=-1), v).view(B, H, N, dh).transpose(1, 2).reshape(B, N, D)
++    o = torch.sigmoid(qkvg[:, :, 3].reshape(B, N, D)) * o
++    return torch.addcmul(a, gate, lin(o, w_o).float())
+ 
+ 
+ _cache: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+@@ -161,5 +294,8 @@ def fused_for(transformer, matmul_dtype: torch.dtype) -> FusedTokenTransformer:
+     """Fused weights for ``transformer``, built once per module and dtype."""
+     per = _cache.setdefault(transformer, {})
+     if matmul_dtype not in per:
+-        per[matmul_dtype] = FusedTokenTransformer(transformer, matmul_dtype)
++        fused = FusedTokenTransformer(transformer, matmul_dtype)
++        if os.environ.get(COMPILE_ENV_VAR, "0").strip().lower() in ("1", "true", "on"):
++            fused.enable_compile()
++        per[matmul_dtype] = fused
+     return per[matmul_dtype]
+diff --git a/src/boltz/model/layers/mps_gemm.py b/src/boltz/model/layers/mps_gemm.py
+new file mode 100644
+index 0000000..9265918
+--- /dev/null
++++ b/src/boltz/model/layers/mps_gemm.py
+@@ -0,0 +1,210 @@
++"""Metal 4 tensor-op GEMMs (Apple GPU neural accelerators) with fused epilogues, for MPS.
++
++All kernels compute Y = X @ W^T for row-major X [M, K] and W [N, K] (PyTorch Linear
++layout) with MetalPerformancePrimitives ``matmul2d`` and fp32 accumulation, then apply
++an epilogue on the fp32 tile before writing it:
++
++- ``linear(x, w, bias=None)``         -> X W^T (+ bias), in x's dtype
++- ``linear_residual(x, w, a, gate)``  -> a += gate * (X W^T)   (a, gate fp32; in place)
++- ``linear_swiglu(x, w1, w2, w3)``    -> (X W1^T) * silu(X W2^T) * (X W3^T)
++
++Issuing these through ``torch.mps.compile_shader`` (like the other custom kernels in the
++fused token transformer) instead of interleaving them with PyTorch's own matmuls avoids
++a per-transition cost between the two kinds of GPU work.
++"""
++
++from __future__ import annotations
++
++import torch
++
++_SRC = r"""
++#include <metal_stdlib>
++#include <metal_tensor>
++#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
++using namespace metal;
++using namespace mpp::tensor_ops;
++
++using ext2 = dextents<int32_t, 2>;
++
++template <typename T>
++inline tensor<device T, ext2, tensor_inline> mat(device T* p, int inner, int outer) {
++    return tensor<device T, ext2, tensor_inline>(p, ext2(inner, outer));
++}
++
++// P: 0 M, 1 N, 2 K, 3 a row stride, 4 has_bias, 5 gate row stride
++template <typename T, int BM, int BN, int NSG, int EPI>
++kernel void gemm(device T* X [[buffer(0)]],
++                 device T* W [[buffer(1)]],
++                 device T* Y [[buffer(2)]],
++                 device const T* bias [[buffer(3)]],
++                 device float* A [[buffer(4)]],
++                 device const float* G [[buffer(5)]],
++                 constant long* P [[buffer(6)]],
++                 uint2 tgid [[threadgroup_position_in_grid]])
++{
++    const int M = (int)P[0], N = (int)P[1], K = (int)P[2];
++    auto tX = mat(X, K, M);
++    auto tW = mat(W, K, N);
++    constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false,
++                                              matmul2d_descriptor::mode::multiply);
++    matmul2d<desc, execution_simdgroups<NSG>> op;
++    const int m0 = tgid.y * BM, n0 = tgid.x * BN;
++    auto mX = tX.slice(0, m0);
++    auto mW = tW.slice(0, n0);
++    auto c = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW), float>();
++    op.run(mX, mW, c);
++    if (EPI == 0) {          // Y = XW^T (+ bias)
++        const bool hb = P[4] != 0;
++#pragma unroll
++        for (uint16_t i = 0; i < c.get_capacity(); ++i) {
++            if (c.is_valid_element(i)) {
++                auto idx = c.get_multidimensional_index(i);
++                const int n = n0 + idx[0], m = m0 + idx[1];
++                if (n < N && m < M) {
++                    float v = c[i];
++                    if (hb) v += float(bias[n]);
++                    Y[(long)m * N + n] = T(v);
++                }
++            }
++        }
++    } else {                 // A += G * (XW^T)
++        const long sa = P[3], sg = P[5];
++#pragma unroll
++        for (uint16_t i = 0; i < c.get_capacity(); ++i) {
++            if (c.is_valid_element(i)) {
++                auto idx = c.get_multidimensional_index(i);
++                const int n = n0 + idx[0], m = m0 + idx[1];
++                if (n < N && m < M) {
++                    const long o = (long)m * sa + n;
++                    A[o] = fma(G[(long)m * sg + n], c[i], A[o]);
++                }
++            }
++        }
++    }
++}
++
++// Y = (X W1^T) * silu(X W2^T) * (X W3^T); W = [W1; W2; W3] with N rows each. P: 0 M, 1 N, 2 K
++template <typename T, int BM, int BN, int NSG>
++kernel void gemm_swiglu(device T* X [[buffer(0)]],
++                        device T* W [[buffer(1)]],
++                        device T* Y [[buffer(2)]],
++                        constant long* P [[buffer(3)]],
++                        uint2 tgid [[threadgroup_position_in_grid]])
++{
++    const int M = (int)P[0], N = (int)P[1], K = (int)P[2];
++    auto tX = mat(X, K, M);
++    auto tW = mat(W, K, 3 * N);
++    constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false,
++                                              matmul2d_descriptor::mode::multiply);
++    matmul2d<desc, execution_simdgroups<NSG>> op;
++    const int m0 = tgid.y * BM, n0 = tgid.x * BN;
++    auto mX = tX.slice(0, m0);
++    auto w1 = tW.slice(0, n0);
++    auto w2 = tW.slice(0, N + n0);
++    auto w3 = tW.slice(0, 2 * N + n0);
++    auto c1 = op.template get_destination_cooperative_tensor<decltype(mX), decltype(w1), float>();
++    auto c2 = op.template get_destination_cooperative_tensor<decltype(mX), decltype(w1), float>();
++    auto c3 = op.template get_destination_cooperative_tensor<decltype(mX), decltype(w1), float>();
++    op.run(mX, w1, c1);
++    op.run(mX, w2, c2);
++    op.run(mX, w3, c3);
++#pragma unroll
++    for (uint16_t i = 0; i < c1.get_capacity(); ++i) {
++        if (c1.is_valid_element(i)) {
++            auto idx = c1.get_multidimensional_index(i);
++            const int n = n0 + idx[0], m = m0 + idx[1];
++            if (n < N && m < M) {
++                // round each projection to T first, like the unfused PyTorch path
++                const float h1 = float(T(c1[i])), h2 = float(T(c2[i])), h3 = float(T(c3[i]));
++                Y[(long)m * N + n] = T(h1 * (h2 / (1.0f + exp(-h2))) * h3);
++            }
++        }
++    }
++}
++
++#define INST(TN, T, BM, BN, NSG) \
++template [[host_name("gemm_" TN "_" #BM "_" #BN "_" #NSG "_0")]] kernel void gemm<T, BM, BN, NSG, 0>(device T*, device T*, device T*, device const T*, device float*, device const float*, constant long*, uint2); \
++template [[host_name("gemm_" TN "_" #BM "_" #BN "_" #NSG "_1")]] kernel void gemm<T, BM, BN, NSG, 1>(device T*, device T*, device T*, device const T*, device float*, device const float*, constant long*, uint2); \
++template [[host_name("gemm_swiglu_" TN "_" #BM "_" #BN "_" #NSG)]] kernel void gemm_swiglu<T, BM, BN, NSG>(device T*, device T*, device T*, constant long*, uint2);
++
++INST("f16", half, 64, 64, 4)
++INST("f16", half, 64, 128, 4)
++INST("f16", half, 64, 32, 4)
++INST("f16", half, 32, 64, 4)
++INST("bf16", bfloat, 64, 64, 4)
++INST("bf16", bfloat, 64, 32, 4)
++"""
++
++_LIB = None
++_DT = {torch.float16: "f16", torch.bfloat16: "bf16"}
++CFG = {"linear": (64, 64), "residual": (64, 32), "swiglu": (64, 32)}
++
++
++def _lib():
++    global _LIB
++    if _LIB is None:
++        _LIB = torch.mps.compile_shader(_SRC)
++    return _LIB
++
++
++def available() -> bool:
++    """True if this machine's Metal compiler accepts the tensor-op kernels."""
++    try:
++        _lib()
++    except Exception:  # noqa: BLE001
++        return False
++    return True
++
++
++def supported(dtype: torch.dtype) -> bool:
++    return dtype in _DT
++
++
++def _grid(M, N, bm, bn):  # noqa: ANN001, ANN202, N803
++    return dict(threads=(((N + bn - 1) // bn) * 128, (M + bm - 1) // bm, 1), group_size=(128, 1, 1))
++
++
++def _x2d(x):  # noqa: ANN001, ANN202
++    x2 = x.reshape(-1, x.shape[-1])
++    return x2 if x2.is_contiguous() else x2.contiguous()
++
++
++def linear(x, w, bias=None, cfg=None):  # noqa: ANN001, ANN201
++    x2 = _x2d(x)
++    M, K = x2.shape
++    N = w.shape[0]
++    bm, bn = cfg or CFG["linear"]
++    y = torch.empty((M, N), device=x.device, dtype=x.dtype)
++    dummy = y.new_empty((1,), dtype=torch.float32)
++    getattr(_lib(), f"gemm_{_DT[x.dtype]}_{bm}_{bn}_4_0")(
++        x2, w, y, bias if bias is not None else y, dummy, dummy, [M, N, K, 0, int(bias is not None), 0],
++        **_grid(M, N, bm, bn),
++    )
++    return y.view(*x.shape[:-1], N)
++
++
++def linear_residual(x, w, a, gate, cfg=None):  # noqa: ANN001, ANN201
++    """a += gate * (x @ w^T), in place on the fp32 residual stream ``a``."""
++    x2 = _x2d(x)
++    M, K = x2.shape
++    N = w.shape[0]
++    a2 = a.view(-1, N)  # residual stream: must be row-collapsible (it is contiguous)
++    g2 = gate.reshape(-1, N)  # a strided view when the leading dims collapse, else a copy
++    if a2.stride(1) != 1 or g2.stride(1) != 1:
++        raise ValueError("last dim must be contiguous")
++    bm, bn = cfg or CFG["residual"]
++    getattr(_lib(), f"gemm_{_DT[x.dtype]}_{bm}_{bn}_4_1")(
++        x2, w, x2, x2, a2, g2, [M, N, K, a2.stride(0), 0, g2.stride(0)], **_grid(M, N, bm, bn)
++    )
++    return a
++
++
++def linear_swiglu(x, w, cfg=None):  # noqa: ANN001, ANN201
++    """For w = [W1; W2; W3] ([3F, K]): (x W1^T) * silu(x W2^T) * (x W3^T)."""
++    x2 = _x2d(x)
++    M, K = x2.shape
++    N = w.shape[0] // 3
++    bm, bn = cfg or CFG["swiglu"]
++    y = torch.empty((M, N), device=x.device, dtype=x.dtype)
++    getattr(_lib(), f"gemm_swiglu_{_DT[x.dtype]}_{bm}_{bn}_4")(x2, w, y, [M, N, K], **_grid(M, N, bm, bn))
++    return y.view(*x.shape[:-1], N)
+diff --git a/src/boltz/model/layers/mps_rowwise.py b/src/boltz/model/layers/mps_rowwise.py
+new file mode 100644
+index 0000000..6778929
+--- /dev/null
++++ b/src/boltz/model/layers/mps_rowwise.py
+@@ -0,0 +1,176 @@
++"""Fused row-wise Metal kernels for the diffusion token transformer on MPS.
++
++Each kernel replaces a chain of 3-5 small PyTorch ops (and their launches) in the
++fused token-transformer layer loop; one threadgroup handles one token row.
++
++- ``ln_mod``:        out = shift + scale * LayerNorm(a)                    (AdaLN, no affine)
++- ``resid_ln_mod``:  a += gate * y  (in place), out = shift + scale * LayerNorm(a)
++- ``swiglu``:        out = h[:, :F] * silu(h[:, F:2F]) * h[:, 2F:]
++
++``a`` (the residual stream), ``gate``, ``shift`` and ``scale`` are fp32; ``y``/``h``
++and the outputs use the matmul dtype (fp32, fp16 or bf16). Reductions are fp32.
++"""
++
++from __future__ import annotations
++
++import torch
++
++_SRC = r"""
++#include <metal_stdlib>
++using namespace metal;
++
++constant constexpr int TG = 256;
++
++inline float tg_sum(float v, threadgroup float* sh, ushort tid, ushort sg, ushort lane) {
++    v = simd_sum(v);
++    if (lane == 0) sh[sg] = v;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float t = (lane < TG / 32) ? sh[lane] : 0.0f;
++    t = simd_sum(t);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    return t;
++}
++
++// P: 0 D, 1 eps-bits(unused), 2 a row stride, 3 shift row stride, 4 scale row stride,
++//    5 gate row stride, 6 y row stride, 7 out row stride
++template <typename T, bool RESID>
++kernel void ln_mod(device float* a [[buffer(0)]],
++                   device const float* gate [[buffer(1)]],
++                   device const T* y [[buffer(2)]],
++                   device const float* shift [[buffer(3)]],
++                   device const float* scale [[buffer(4)]],
++                   device T* out [[buffer(5)]],
++                   constant long* P [[buffer(6)]],
++                   constant float& eps [[buffer(7)]],
++                   uint row [[threadgroup_position_in_grid]],
++                   ushort tid [[thread_index_in_threadgroup]],
++                   ushort sg [[simdgroup_index_in_threadgroup]],
++                   ushort lane [[thread_index_in_simdgroup]])
++{
++    threadgroup float sh[TG / 32];
++    const int D = (int)P[0];
++    constexpr int MAXE = 4;  // D <= TG * MAXE
++    device float* ar = a + row * P[2];
++    float x[MAXE];
++    float s = 0.0f;
++#pragma unroll
++    for (int e = 0; e < MAXE; ++e) {
++        int c = tid + e * TG;
++        float v = 0.0f;
++        if (c < D) {
++            v = ar[c];
++            if (RESID) {
++                v += gate[row * P[5] + c] * float(y[row * P[6] + c]);
++                ar[c] = v;
++            }
++        }
++        x[e] = v;
++        s += v;
++    }
++    const float mean = tg_sum(s, sh, tid, sg, lane) / D;
++    float q = 0.0f;
++#pragma unroll
++    for (int e = 0; e < MAXE; ++e) {
++        int c = tid + e * TG;
++        if (c < D) { float d = x[e] - mean; q += d * d; }
++    }
++    const float rstd = rsqrt(tg_sum(q, sh, tid, sg, lane) / D + eps);
++#pragma unroll
++    for (int e = 0; e < MAXE; ++e) {
++        int c = tid + e * TG;
++        if (c < D) out[row * P[7] + c] = T(fma(scale[row * P[4] + c], (x[e] - mean) * rstd, shift[row * P[3] + c]));
++    }
++}
++
++// P: 0 F (inner), 1 h row stride, 2 out row stride
++template <typename T>
++kernel void swiglu(device const T* h [[buffer(0)]],
++                   device T* out [[buffer(1)]],
++                   constant long* P [[buffer(2)]],
++                   uint2 gid [[thread_position_in_grid]])
++{
++    const int F = (int)P[0];
++    const int c = gid.x;
++    if (c >= F) return;
++    device const T* hr = h + gid.y * P[1];
++    float g = float(hr[F + c]);
++    out[gid.y * P[2] + c] = T(float(hr[c]) * (g / (1.0f + exp(-g))) * float(hr[2 * F + c]));
++}
++
++#define INST(TN, T) \
++template [[host_name("ln_mod_" TN)]] kernel void ln_mod<T, false>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
++template [[host_name("resid_ln_mod_" TN)]] kernel void ln_mod<T, true>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
++template [[host_name("swiglu_" TN)]] kernel void swiglu<T>(device const T*, device T*, constant long*, uint2);
++
++INST("f32", float)
++INST("f16", half)
++INST("bf16", bfloat)
++"""
++
++_LIB = None
++_DT = {torch.float32: "f32", torch.float16: "f16", torch.bfloat16: "bf16"}
++
++
++def _lib():
++    global _LIB
++    if _LIB is None:
++        _LIB = torch.mps.compile_shader(_SRC)
++    return _LIB
++
++
++def supported(dim: int, dtype: torch.dtype) -> bool:
++    return dim <= 1024 and dtype in _DT
++
++
++def _rows(t: torch.Tensor) -> tuple[int, int]:
++    """(number of rows, row stride) of a [..., D] view whose leading dims collapse to one."""
++    rows = t[..., 0].numel()
++    if t.stride(-1) != 1:
++        raise ValueError("last dim must be contiguous")
++    lead = t.shape[:-1]
++    stride = t.stride(-2) if t.dim() > 1 else t.shape[-1]
++    # leading dims must collapse with a single stride
++    expect = stride
++    for size, st in zip(reversed(lead), reversed(t.stride()[:-1])):
++        if size != 1 and st != expect:
++            raise ValueError("leading dims do not collapse")
++        expect = st * size
++    return rows, stride
++
++
++def _launch(a, gate, y, shift, scale, eps, out_dtype, resid):  # noqa: ANN001, ANN202
++    D = a.shape[-1]
++    rows, sa = _rows(a)
++    out = torch.empty(a.shape, device=a.device, dtype=out_dtype)
++    _, ss = _rows(shift)
++    _, sc = _rows(scale)
++    sg = _rows(gate)[1] if resid else 0
++    sy = _rows(y)[1] if resid else 0
++    P = [D, 0, sa, ss, sc, sg, sy, D]
++    name = ("resid_ln_mod_" if resid else "ln_mod_") + _DT[out_dtype]
++    getattr(_lib(), name)(
++        a, gate if resid else a, y if resid else out, shift, scale, out, P, float(eps),
++        threads=(rows * 256, 1, 1), group_size=(256, 1, 1),
++    )
++    return out
++
++
++def ln_mod(a, shift, scale, eps, out_dtype):  # noqa: ANN001, ANN201
++    """shift + scale * LayerNorm(a) (no affine), written in out_dtype."""
++    return _launch(a, None, None, shift, scale, eps, out_dtype, False)
++
++
++def resid_ln_mod(a, gate, y, shift, scale, eps):  # noqa: ANN001, ANN201
++    """a += gate * y in place; returns shift + scale * LayerNorm(a) in y's dtype."""
++    return _launch(a, gate, y, shift, scale, eps, y.dtype, True)
++
++
++def swiglu(h):  # noqa: ANN001, ANN201
++    """h[..., :F] * silu(h[..., F:2F]) * h[..., 2F:] for h = [..., 3F]."""
++    F = h.shape[-1] // 3
++    rows, sh = _rows(h)
++    out = torch.empty((*h.shape[:-1], F), device=h.device, dtype=h.dtype)
++    getattr(_lib(), f"swiglu_{_DT[h.dtype]}")(
++        h, out, [F, sh, F], threads=(F, rows, 1), group_size=(min(F, 256), 1, 1)
++    )
++    return out
+diff --git a/src/boltz/model/layers/triangular_attention/mps_kernel.py b/src/boltz/model/layers/triangular_attention/mps_kernel.py
+index 07e01ae..685772b 100644
+--- a/src/boltz/model/layers/triangular_attention/mps_kernel.py
++++ b/src/boltz/model/layers/triangular_attention/mps_kernel.py
+@@ -71,7 +71,7 @@ template [[host_name("bias_prep_bf16")]] kernel void bias_prep<bfloat>(device co
+ //            4..7 q strides (b,i,h,j), 8..11 k, 12..15 v, 16..19 out   [unit stride on d]
+ // tb: fp32 [B,H,J,TJ] (x log2 e), mb: fp32 [B,I,TJ] (x log2 e)
+ // ---------------------------------------------------------------------------------------------
+-template <typename T, typename MT, int NSG, int BK, bool DB>
++template <typename T, typename MT, int NSG, int BK, bool DB, int D = 32, bool GATE = false>
+ kernel void tri_attn(
+     device const T* q [[buffer(0)]],
+     device const T* k [[buffer(1)]],
+@@ -80,13 +80,14 @@ kernel void tri_attn(
+     device const float* tb [[buffer(4)]],
+     device T* out [[buffer(5)]],
+     constant long* P [[buffer(6)]],
++    device const T* g [[buffer(7)]],
+     uint3 tgp [[threadgroup_position_in_grid]],
+     ushort sg [[simdgroup_index_in_threadgroup]],
+     ushort lane [[thread_index_in_simdgroup]],
+     ushort tid [[thread_index_in_threadgroup]])
+ {
+     constexpr float LOG2E = 1.4426950408889634f;
+-    constexpr int D = 32;
++    constexpr int NC = D / 8;                 // 8-wide column fragments per head
+     constexpr int NT = NSG * 32;
+     constexpr int BQ = NSG * 8;
+     constexpr int PAD = 16 / sizeof(MT);
+@@ -136,10 +137,10 @@ kernel void tri_attn(
+     const short fm = (qid & 4) + ((lane / 2) % 4);
+     const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+ 
+-    simdgroup_matrix<MT, 8, 8> Qf[4];
+-    simdgroup_float8x8 O[4];
++    simdgroup_matrix<MT, 8, 8> Qf[NC];
++    simdgroup_float8x8 O[NC];
+ #pragma unroll
+-    for (int c = 0; c < 4; ++c) {
++    for (int c = 0; c < NC; ++c) {
+         simdgroup_load(Qf[c], smem + (sg * 8) * LD + c * 8, LD);
+         O[c] = simdgroup_float8x8(0.0f);
+     }
+@@ -208,7 +209,7 @@ kernel void tri_attn(
+                 S[kt] = simdgroup_float8x8(0.0f);
+                 {
+ #pragma unroll
+-                    for (int c = 0; c < 4; ++c) {
++                    for (int c = 0; c < NC; ++c) {
+                         simdgroup_matrix<MT, 8, 8> Kt;
+                         simdgroup_load(Kt, Ks + c * 8 * LDT + kt * 8, LDT);
+                         simdgroup_multiply_accumulate(S[kt], Qf[c], Kt, S[kt]);
+@@ -250,7 +251,7 @@ kernel void tri_attn(
+             l_i = l_i * fac + rsum;
+             m_i = m_new;
+ #pragma unroll
+-            for (int c = 0; c < 4; ++c) {
++            for (int c = 0; c < NC; ++c) {
+                 thread auto& oe = O[c].thread_elements();
+                 oe[0] *= fac;
+                 oe[1] *= fac;
+@@ -259,7 +260,7 @@ kernel void tri_attn(
+             for (int kt = 0; kt < NKT; ++kt) {
+                 {
+ #pragma unroll
+-                    for (int c = 0; c < 4; ++c) {
++                    for (int c = 0; c < NC; ++c) {
+                         simdgroup_matrix<MT, 8, 8> Vt;
+                         simdgroup_load(Vt, Vs + kt * 8 * LD + c * 8, LD);
+                         simdgroup_multiply_accumulate(O[c], Pm[kt], Vt, O[c]);
+@@ -283,9 +284,15 @@ kernel void tri_attn(
+         const float inv = 1.0f / l_i;
+         device T* orow = op + row * soj + fn;
+ #pragma unroll
+-        for (int c = 0; c < 4; ++c) {
++        for (int c = 0; c < NC; ++c) {
+             thread auto& oe = O[c].thread_elements();
+-            *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(oe[0] * inv), T(oe[1] * inv));
++            float o0 = oe[0] * inv, o1 = oe[1] * inv;
++            if (GATE) {  // out *= sigmoid(g), g strided like q: P[20..23] (b,i,h,j)
++                device const T* gp = g + b * P[20] + i * P[21] + h * P[22] + row * P[23] + fn + c * 8;
++                o0 /= 1.0f + exp(-float(gp[0]));
++                o1 /= 1.0f + exp(-float(gp[1]));
++            }
++            *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(o0), T(o1));
+         }
+     }
+ }
+@@ -294,7 +301,16 @@ kernel void tri_attn(
+ template [[host_name("tri_attn_" TN "_" MTN "_" #NSG "_" #BK "_" #DB)]] \
+ kernel void tri_attn<T, MT, NSG, BK, DB>( \
+     device const T*, device const T*, device const T*, device const float*, device const float*, \
+-    device T*, constant long*, uint3, ushort, ushort, ushort);
++    device T*, constant long*, device const T*, uint3, ushort, ushort, ushort);
++
++// Token (single-row) attention with head dim 48 and a fused sigmoid output gate.
++#define INST_TOK(TN, T, MTN, MT, D) INST_TOKC(TN, T, MTN, MT, D, 4, 16) INST_TOKC(TN, T, MTN, MT, D, 2, 16) \
++    INST_TOKC(TN, T, MTN, MT, D, 1, 16) INST_TOKC(TN, T, MTN, MT, D, 2, 32) INST_TOKC(TN, T, MTN, MT, D, 4, 32)
++#define INST_TOKC(TN, T, MTN, MT, D, NSG, BK) \
++template [[host_name("tok_attn_" TN "_" MTN "_" #D "_" #NSG "_" #BK)]] \
++kernel void tri_attn<T, MT, NSG, BK, false, D, true>( \
++    device const T*, device const T*, device const T*, device const float*, device const float*, \
++    device T*, constant long*, device const T*, uint3, ushort, ushort, ushort);
+ 
+ #define INST_CFGS(TN, T, MTN, MT) \
+ INST(TN, T, MTN, MT, 4, 16, 0) \
+@@ -309,6 +325,10 @@ INST_CFGS("bf16", bfloat, "bf16", bfloat)
+ INST_CFGS("f16", half, "f16", half)
+ INST("bf16", bfloat, "f32", float, 4, 16, 0)
+ INST("f16", half, "f32", float, 4, 16, 0)
++INST_TOK("f16", half, "f32", float, 48)
++INST_TOK("f16", half, "f16", half, 48)
++INST_TOK("f32", float, "f32", float, 48)
++INST_TOK("bf16", bfloat, "f32", float, 48)
+ """
+ 
+ _LIB = None
+@@ -388,7 +408,50 @@ def tri_attention_fused(q, k, v, mask_bias, tri_bias, cfg=None, out_layout="jh")
+     bq = nsg * 8
+     nqb = (J + bq - 1) // bq
+     fn = getattr(_lib(), f"tri_attn_{_DT[dt]}_{mt}_{nsg}_{bk}_{int(db)}")
+-    fn(q, k, v, mb, tb, out, P, threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
++    fn(q, k, v, mb, tb, out, P, q, threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
++    return out
++
++
++def prep_token_bias(bias, mask_bias, block=32):
++    """Timestep-invariant inputs of token_attention, built once per sampling run.
++
++    bias:      [L, B, H, N, N] per-layer pair bias (any float dtype / strides)
++    mask_bias: [B, N] additive key mask (e.g. -inf * (1 - mask))
++    Returns (tb fp32 [L, B, H, N, Np], mb fp32 [B, 1, Np]), x log2(e), keys zero padded to Np.
++    """
++    L, B, H, N, _ = bias.shape
++    Np = (N + block - 1) // block * block
++    tb = bias.new_zeros((L, B, H, N, Np), dtype=torch.float32)
++    tb[..., :N] = bias.float() * _LOG2E
++    mb = mask_bias.new_zeros((B, 1, Np), dtype=torch.float32)
++    mb[:, 0, :N] = mask_bias.float() * _LOG2E
++    return tb.contiguous(), mb
++
++
++TOKEN_CFG = (4, 16)  # (simdgroups per threadgroup, key block); tb must be padded to the key block
++
++
++def token_attention(q, k, v, g, mb, tb, mt=None, cfg=None):
++    """sigmoid(g) * softmax(q.k^T + mask + bias) v for one transformer layer, as one kernel.
++
++    q, k, v, g: [B, N, H, D] views (unit stride on D, e.g. slices of a fused qkvg projection);
++    the attention scale must already be folded into q. mb, tb: one layer of prep_token_bias.
++    Returns a contiguous [B, N, H, D] tensor in q's dtype (fp32 softmax and accumulation).
++    """
++    B, N, H, D = q.shape
++    dt = q.dtype
++    if mt is None:
++        mt = "f32" if dt != torch.float16 else "f32"
++    Np = tb.shape[-1]
++    out = torch.empty((B, N, H, D), device=q.device, dtype=dt)
++    s4 = lambda t: [t.stride(0), 0, t.stride(2), t.stride(1)]  # (b, i, h, j)
++    P = [N, H, Np, 1] + s4(q) + s4(k) + s4(v) + s4(out) + s4(g)
++    nsg, bk = cfg or TOKEN_CFG
++    if Np % bk:
++        raise ValueError(f"bias key padding {Np} is not a multiple of the key block {bk}")
++    nqb = (N + 8 * nsg - 1) // (8 * nsg)
++    fn = getattr(_lib(), f"tok_attn_{_DT[dt]}_{mt}_{D}_{nsg}_{bk}")
++    fn(q, k, v, mb, tb, out, P, g, threads=(nqb * nsg * 32, H, B), group_size=(nsg * 32, 1, 1))
+     return out
+ 
+ 
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index baac9a8..dfa1eec 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -207,7 +207,7 @@
+     "data/filter/static/polymer.py": "d7723a5d39cd145e466039ddebcaf372daf690c24354f158721c7c10584d9c8f",
+     "data/module/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "data/module/inference.py": "4c89eed11fd25aff7896cc931c3b27851950a93118575e9749771677568b317f",
+-    "data/module/inferencev2.py": "099fae5e36d6f4daec650ba7098d5932626a695e664ba9bea69bcc55311f0ce0",
++    "data/module/inferencev2.py": "cc9bba1c8ca8c59ff514ec12f80b13a331b315d541fb97107d20dd73810f250a",
+     "data/module/training.py": "3cb37169803b78ea35c4cde94e98f1d75f542572b1be77407dae0e7230ab0245",
+     "data/module/trainingv2.py": "ffb6fd31d7adc79ca091fef0bfc98c1e558bb4e91e1686e6dc1ec195351f142c",
+     "data/mol.py": "33e6366b7824d388eca2bd02403af31876053aec272709e70aaefd24db063a8d",
+@@ -238,7 +238,7 @@
+     "data/write/pdb.py": "bf7f59ca039609db870048eb6f6ab3e99112a4680fc3d9592cedf7ac17f0e8d2",
+     "data/write/utils.py": "d8fcef78ce2a67b01a76bbb5433a22d83862b7fb382d7973e1c797a46262e32d",
+     "data/write/writer.py": "33e9c462e8f943830f2bc9a0f01ba8c08a50124dff3ebfbfd9a4035638e027ec",
+-    "main.py": "ebc02ad4752ea1488602717b6e08ef8478157fb80c47ba62cfa1965bdc2b117d",
++    "main.py": "690a796bbb06dc3471b2b5742df18c3515c538dd48d3fd52444a546a3af2e4a4",
+     "model/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/attention.py": "db5e82121daacd1865999aa8ce6357596454f24a76c8f82f090cf87274bdd3d1",
+@@ -247,17 +247,21 @@
+     "model/layers/denoiser_inference.py": "563ccad21385af5b649d03aae25c90b8572e93c303d6adb07ea4e4bc6b1cf14e",
+     "model/layers/dropout.py": "cb22161a9683a8d9d16866f4fd3d1ece2cce663e2e4ed738bcd3bd23f47a77b6",
+     "model/layers/flashpairformer.py": "7f10dcf12df9e63e043b8e2d38803666ec7519489c1161bb12544da7e388cc3e",
+-    "model/layers/initialize.py": "2a72bdb547c6bc25a47706dc2ef258a0bf969a5a3d61c21c281b5dad76941b7d",
++    "model/layers/fused_diffusion_transformer.py": "7968ca85b76ee47c4f0157a03f1a443d032d0548389c262a85de3f86bd8b1bd9",
++    "model/layers/initialize.py": "803748c97af60dbb0e19282a2508ba0205a4a9dcb3764e12357a933f0f36d964",
++    "model/layers/mps_gemm.py": "14f5741bc65b89874ee4a9f158f4b843916db5737f6a47af2b2a1be9d38850f4",
++    "model/layers/mps_rowwise.py": "988391f40c3f4a6b9dc313c0364c6b3ac2284ac99772a57b0510b84e83c83c97",
+     "model/layers/msa_inference.py": "44767bae81851dd747616b517f9033bc343ac1070432e1cafffe0d6ccd92a670",
+-    "model/layers/outer_product_mean.py": "d5a19cd45aeeac92cf2e7a46815f0f49dc419f42c3c01875cc0db64af9f1c1fb",
++    "model/layers/outer_product_mean.py": "4d69605d0f84850d4a751ab8248f0ad384b416d385254a76ea37f8123ecf6969",
+     "model/layers/pair_averaging.py": "5951251c8bd1dcefe34257cb97d6f827a88808b879c1122da15d53c7e52375a1",
+-    "model/layers/pairformer.py": "c14e48a59accfcbc927e0130b8744fc92bef3d20572bd364c35cd44c0559731f",
++    "model/layers/pairformer.py": "0b8126e98085db1ad85e98220dfd5220ead8ec65a06e5bc1a2107c7d77d838e5",
+     "model/layers/relative.py": "7cb3b00031b95430dd1f61aa8acf8be8bc3c867586c423e37d5eadf2461e1087",
+     "model/layers/structure_checks.py": "21c93ee2baa02cb3c4d48fb1141dcff0605e08e3cb8ab0941d1a4a741f6c955b",
+     "model/layers/transition.py": "fdbc076809e06abe1562a0badfaa6f38e0bafde0a7c9d5e8daf2ef10a1065f9c",
+     "model/layers/triangular_attention/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/triangular_attention/attention.py": "4bc2a53c4e05d31d0ee532f1907902512644b008f6a742589af8d2459e17f1d2",
+-    "model/layers/triangular_attention/primitives.py": "ade85592f5e8914e8ec5847df72746ba74804ee287053980e7e1ab8ded497d93",
++    "model/layers/triangular_attention/mps_kernel.py": "86c01e342c1a48a94f9dc09269340cc9499af2cef5b1ddc844c6e87d88e9a885",
++    "model/layers/triangular_attention/primitives.py": "ded4ececc37b48c5a1c751e292f640af67c65002ad00fc909a23910448e18000",
+     "model/layers/triangular_attention/utils.py": "7c69159e90b2bd49bc8baf008149df764a7c3548bce519452cf1261212ba29ed",
+     "model/layers/triangular_mult.py": "4e9e799ecfc97180debc74ea77a7f2c2bfbfdb0b55f0f62bc89cf4edbbb2fcdd",
+     "model/loss/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+@@ -279,13 +283,13 @@
+     "model/modules/confidencev2.py": "504b663327a5b47fd9a7c9c89a25d3494c6ce2baf1f37454e99061013ff7a1df",
+     "model/modules/diffusion.py": "26185daa47cd76f624a4919fa0264c5c31b37bcec87deb8bc7144ee34699b89d",
+     "model/modules/diffusion_conditioning.py": "6500f3bd894c27d072581810be5548250eba18f1e400af637d554aebc20ce719",
+-    "model/modules/diffusionv2.py": "920f5d7ff263df28f93f399a4f47442be16f1d1e4af7e183ffe56f6bd1bfc7b6",
++    "model/modules/diffusionv2.py": "9e837c98019994fff7767673c0fbfa1e19f55d88cea67fcc7e837797b122ac8c",
+     "model/modules/encoders.py": "cd7410792cd48dfdf28294bf7ab017584a7193cfbad94f0259c0bf5d357db276",
+     "model/modules/encodersv2.py": "371f12011ac0ad1597feff40ef3edef6fbf5c27942fd427c38f64862e15f2e98",
+     "model/modules/transformers.py": "3043a223826cf598866ed35511b59c9ea2437e33d87f64cb77c9eaa065966251",
+-    "model/modules/transformersv2.py": "9474a76bbb9e14d9b1ef6bf3963d93456dd230289f93b1ea0600e0df9d5b3dc0",
++    "model/modules/transformersv2.py": "ca43adc9cba1a20c736b75a68df0cf07af21a382ee353db14997170f2484424d",
+     "model/modules/trunk.py": "14a21422cb4b9abc7324c5528bea9b5f7d609c63c14fcccf899dfa80d6d2df93",
+-    "model/modules/trunkv2.py": "75d3c157cf8f789d80ad4f937ad1c17dd757d97d3fbc7592f181eecb6e910c2b",
++    "model/modules/trunkv2.py": "b1b2b0ad027d2bdd2566a2f52d0d3419d24199b1519bdf62861fbcf90dcc630d",
+     "model/modules/utils.py": "9752c1ad82549c9cf2638c484f576ce411436130cd1d43265362be38b46bf0f8",
+     "model/optim/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/optim/ema.py": "ae3d5df44e53589d84516eb3fca86b80e1007bf8f3077763ecee65c099e9acc7",
+diff --git a/tests/model/layers/test_mps_token_kernels.py b/tests/model/layers/test_mps_token_kernels.py
+new file mode 100644
+index 0000000..a525b0f
+--- /dev/null
++++ b/tests/model/layers/test_mps_token_kernels.py
+@@ -0,0 +1,117 @@
++"""Metal kernels behind the fused diffusion token transformer on MPS."""
++
++import pytest
++import torch
++import torch.nn.functional as F  # noqa: N812
++
++pytestmark = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
++
++DEV = "mps"
++
++
++@pytest.mark.parametrize("N", [7, 135, 274])
++@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
++def test_token_attention(N, dtype):  # noqa: N803
++    from boltz.model.layers.triangular_attention import mps_kernel as K
++
++    torch.manual_seed(0)
++    B, H, D, L = 1, 16, 48, 2
++    x = (torch.randn(B, N, 4, H, D, device=DEV) * 0.5).to(dtype)
++    bias = torch.randn(L, B, H, N, N, device=DEV)
++    mask = torch.ones(B, N, device=DEV)
++    mask[:, -2:] = 0
++    mbias = (1 - mask) * -1e6
++    tb, mb = K.prep_token_bias(bias, mbias)
++    out = K.token_attention(x[:, :, 0], x[:, :, 1], x[:, :, 2], x[:, :, 3], mb, tb[1])
++    q, k, v, g = (x[:, :, j].float().transpose(1, 2) for j in range(4))
++    scores = q @ k.transpose(-1, -2) + bias[1] + mbias[:, None, None, :]
++    ref = (torch.sigmoid(g) * (scores.softmax(-1) @ v)).transpose(1, 2)
++    tol = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
++    torch.testing.assert_close(out.float(), ref, atol=tol, rtol=0)
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
++def test_rowwise(dtype):
++    from boltz.model.layers import mps_rowwise as R
++
++    torch.manual_seed(0)
++    B, N, L, D = 1, 135, 3, 768
++    mod = torch.randn(B, N, L, 4, D, device=DEV)
++    gates = torch.randn(B, N, L, 2, D, device=DEV)
++    a = torch.randn(B, N, D, device=DEV) * 3 + 1
++    tol = {torch.float32: 1e-5, torch.float16: 1e-3, torch.bfloat16: 1e-2}[dtype]
++
++    ref = mod[:, :, 1, 1] + mod[:, :, 1, 0] * F.layer_norm(a, (D,), eps=1e-5)
++    out = R.ln_mod(a, mod[:, :, 1, 1], mod[:, :, 1, 0], 1e-5, dtype)
++    torch.testing.assert_close(out.float(), ref.to(dtype).float(), atol=tol * ref.abs().max().item(), rtol=0)
++
++    y = torch.randn(B, N, D, device=DEV, dtype=dtype)
++    a_ref = torch.addcmul(a, gates[:, :, 2, 1], y.float())
++    ref = mod[:, :, 2, 3] + mod[:, :, 2, 2] * F.layer_norm(a_ref, (D,), eps=1e-5)
++    a2 = a.clone()
++    out = R.resid_ln_mod(a2, gates[:, :, 2, 1], y, mod[:, :, 2, 3], mod[:, :, 2, 2], 1e-5)
++    torch.testing.assert_close(a2, a_ref, atol=1e-5, rtol=0)
++    torch.testing.assert_close(out.float(), ref.to(dtype).float(), atol=tol * ref.abs().max().item(), rtol=0)
++
++    h = torch.randn(B, N, 3 * 64, device=DEV, dtype=dtype)
++    ref = h[..., :64] * F.silu(h[..., 64:128]) * h[..., 128:]
++    torch.testing.assert_close(R.swiglu(h).float(), ref.float(), atol=tol * 10, rtol=tol)
++
++
++@pytest.mark.parametrize("M", [7, 135, 274])
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
++def test_tensor_gemm(M, dtype):  # noqa: N803
++    from boltz.model.layers import mps_gemm as G
++
++    if not G.available():
++        pytest.skip("Metal tensor ops unavailable")
++    torch.manual_seed(0)
++    rel = {torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
++    x = torch.randn(1, M, 768, device=DEV, dtype=dtype)
++    w = torch.randn(3072, 768, device=DEV, dtype=dtype) * 0.03
++    b = torch.randn(3072, device=DEV, dtype=dtype)
++    ref = F.linear(x.float(), w.float(), b.float())
++    torch.testing.assert_close(G.linear(x, w, b).float(), ref, atol=rel * ref.abs().max().item(), rtol=0)
++
++    gates = torch.randn(1, M, 3, 2, 768, device=DEV)
++    w2 = torch.randn(768, 1536, device=DEV, dtype=dtype) * 0.03
++    u = torch.randn(1, M, 1536, device=DEV, dtype=dtype)
++    a = torch.randn(1, M, 768, device=DEV)
++    a_ref = torch.addcmul(a, gates[:, :, 1, 0], F.linear(u.float(), w2.float()))
++    G.linear_residual(u, w2, a, gates[:, :, 1, 0])
++    torch.testing.assert_close(a, a_ref, atol=rel * a_ref.abs().max().item(), rtol=0)
++
++    w3 = torch.randn(3 * 1536, 768, device=DEV, dtype=dtype) * 0.03
++    h = F.linear(x.float(), w3.float())
++    ref = h[..., :1536] * F.silu(h[..., 1536:3072]) * h[..., 3072:]
++    got = G.linear_swiglu(x, w3).float()
++    torch.testing.assert_close(got, ref, atol=4 * rel * ref.abs().max().item(), rtol=0)
++
++
++@pytest.mark.parametrize("gemm", ["0", "1"])
++@pytest.mark.parametrize("dtype_name", ["fp32", "fp16"])
++def test_fused_transformer_matches_module(dtype_name, gemm, monkeypatch):
++    """The Metal layer loop computes the eager DiffusionTransformer's function."""
++    from boltz.model.layers import fused_diffusion_transformer as fdt
++    from boltz.model.modules.transformersv2 import DiffusionTransformer
++
++    torch.manual_seed(0)
++    D, H, L, N = 768, 16, 3, 40
++    m = DiffusionTransformer(depth=L, heads=H, dim=D, dim_single_cond=D).to(DEV).eval()
++    with torch.no_grad():
++        for p in m.parameters():
++            p.normal_(0, 0.03)
++    a = torch.randn(1, N, D, device=DEV)
++    s = torch.randn(1, N, D, device=DEV)
++    bias = torch.randn(1, N, N, H * L, device=DEV)
++    mask = torch.ones(1, N, device=DEV)
++    mask[:, -3:] = 0
++    with torch.no_grad():
++        monkeypatch.setenv(fdt.ENV_VAR, "off")
++        ref = m(a, s=s, bias=bias, mask=mask)
++        monkeypatch.setenv(fdt.ENV_VAR, dtype_name)
++        monkeypatch.setenv(fdt.GEMM_ENV_VAR, gemm)
++        fdt._cache.clear()
++        out = m(a, s=s, bias=bias, mask=mask)
++    tol = 1e-3 if dtype_name == "fp32" else 5e-2
++    torch.testing.assert_close(out, ref, atol=tol * ref.abs().max().item(), rtol=0)
+-- 
+2.50.1 (Apple Git-155)
+

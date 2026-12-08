@@ -1,0 +1,162 @@
+From deff97b2538177c30ad40dfca90a24c6344522c6 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 07:31:39 -0800
+Subject: [PATCH 36/36] Denoiser: tensor-op token attention for fp16 q/k/v/g
+
+The cooperative-tensor attention kernel with head dim 48 replaces the
+simdgroup token-attention kernel in the fp16 fused denoiser
+(BOLTZ_MPS_TOK_TC=0 disables). prep_token_bias pads the key mask with
+-1e30 past N (the simdgroup kernel masks those keys itself: its outputs
+stay byte-identical). N=274: 112 -> 28 us per layer call. Harness
+predict_step s1: pdl1 6.00 -> 5.75 s, l0092 2.32 -> 2.27 s. Validated as
+s1l and s16l: l0092 seeds 0-19 all in the fp32 mode, pdl1 s0-2 and the
+crystal set (15 runs) equal to fp32/s16h at 0.01 A.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../layers/fused_diffusion_transformer.py     |  5 +++-
+ src/boltz/model/layers/mps_split_gemm.py      | 20 ++++++++++++++++
+ .../layers/triangular_attention/mps_kernel.py |  5 ++--
+ src/boltz/upstream/contract.json              |  6 ++---
+ tests/model/layers/test_mps_split_gemm.py     | 23 +++++++++++++++++++
+ 5 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/src/boltz/model/layers/fused_diffusion_transformer.py b/src/boltz/model/layers/fused_diffusion_transformer.py
+index 2ab8850..f662576 100644
+--- a/src/boltz/model/layers/fused_diffusion_transformer.py
++++ b/src/boltz/model/layers/fused_diffusion_transformer.py
+@@ -225,6 +225,9 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
+     B, N, D = a.shape
+     tb, mb = bm
+     gemm = mps_gemm.supported(mm) and _gemm_ok()
++    from boltz.model.layers import mps_split_gemm as _sg
++
++    tok_attn = _sg.token_attention_ct if _sg.token_attention_ct_ok(mm, dh, tb) else token_attention
+     F_linear = F.linear
+     if mm == torch.float32:
+         from boltz.model.layers import mps_split_gemm
+@@ -251,7 +254,7 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
+             qkvg = mps_gemm.linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
+         else:
+             qkvg = F_linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
+-        o = token_attention(qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2], qkvg[:, :, 3], mb, tb[i]).view(B, N, D)
++        o = tok_attn(qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2], qkvg[:, :, 3], mb, tb[i]).view(B, N, D)
+         if gemm:
+             mps_gemm.linear_residual(o, w_o[i], a, gates[:, :, i, 0])
+             x = ln_mod(a, mod[:, :, i, 3], scales[:, :, i, 1], a_eps, mm)
+diff --git a/src/boltz/model/layers/mps_split_gemm.py b/src/boltz/model/layers/mps_split_gemm.py
+index 49023b6..caf5eef 100644
+--- a/src/boltz/model/layers/mps_split_gemm.py
++++ b/src/boltz/model/layers/mps_split_gemm.py
+@@ -771,6 +771,26 @@ def tri_attention_ct(q, k, v, g, mb, tb, transpose_out=False, write_lo=False):
+     return hi.view(B, I, J, H * D), lo.view(B, I, J, H * D)
+ 
+ 
++TOK_TC_ENV_VAR = "BOLTZ_MPS_TOK_TC"  # tensor-op token attention for fp16 q/k/v/g (default on)
++
++
++def token_attention_ct_ok(dtype: torch.dtype, head_dim: int, tb: torch.Tensor) -> bool:
++    return (dtype == torch.float16 and head_dim == 48 and tb.device.type == "mps" and tb.shape[-1] % 32 == 0
++            and os.environ.get(TOK_TC_ENV_VAR, "1").strip().lower() not in ("0", "off", "false") and available())
++
++
++def token_attention_ct(q, k, v, g, mb, tb):  # noqa: ANN001, ANN201
++    """mps_kernel.token_attention for fp16 [B, N, H, 48] q/k/v/g on tensor ops (mb padded with -1e30 past N)."""
++    B, N, H, D = q.shape
++    Np = tb.shape[-1]
++    out = torch.empty((B, N, H, D), device=q.device, dtype=torch.float16)
++    s4 = lambda t: [t.stride(0), 0, t.stride(2), t.stride(1)]  # noqa: E731  (b, i, h, j)
++    P = [N, H, Np, 1] + s4(q) + s4(k) + s4(v) + s4(out) + s4(g) + [0]
++    _lib().tok_attn_ct_48(q, k, v, mb, tb, out, P, g, out, threads=(((N + 63) // 64) * 128, H, B),
++                          group_size=(128, 1, 1))
++    return out
++
++
+ def gemm_swiglu(xs, ws, cfg=None):  # noqa: ANN001, ANN201
+     xh, xl = xs
+     wh, wl = ws
+diff --git a/src/boltz/model/layers/triangular_attention/mps_kernel.py b/src/boltz/model/layers/triangular_attention/mps_kernel.py
+index 868e066..c43a778 100644
+--- a/src/boltz/model/layers/triangular_attention/mps_kernel.py
++++ b/src/boltz/model/layers/triangular_attention/mps_kernel.py
+@@ -475,13 +475,14 @@ def prep_token_bias(bias, mask_bias, block=32):
+ 
+     bias:      [L, B, H, N, N] per-layer pair bias (any float dtype / strides)
+     mask_bias: [B, N] additive key mask (e.g. -inf * (1 - mask))
+-    Returns (tb fp32 [L, B, H, N, Np], mb fp32 [B, 1, Np]), x log2(e), keys zero padded to Np.
++    Returns (tb fp32 [L, B, H, N, Np], mb fp32 [B, 1, Np]), x log2(e), keys padded to Np (tb 0, mb -1e30).
+     """
+     L, B, H, N, _ = bias.shape
+     Np = (N + block - 1) // block * block
+     tb = bias.new_zeros((L, B, H, N, Np), dtype=torch.float32)
+     tb[..., :N] = bias.float() * _LOG2E
+-    mb = mask_bias.new_zeros((B, 1, Np), dtype=torch.float32)
++    # keys past N: -1e30 (the tensor-op kernel relies on it; the simdgroup kernel masks them itself)
++    mb = mask_bias.new_full((B, 1, Np), -1.0e30, dtype=torch.float32)
+     mb[:, 0, :N] = mask_bias.float() * _LOG2E
+     return tb.contiguous(), mb
+ 
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index 6a40f50..eb9276c 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -248,14 +248,14 @@
+     "model/layers/denoiser_inference.py": "629f51038c8b2518b074f4efa8dfff13319d25f09d671975610fd0bab8e1b95d",
+     "model/layers/dropout.py": "cb22161a9683a8d9d16866f4fd3d1ece2cce663e2e4ed738bcd3bd23f47a77b6",
+     "model/layers/flashpairformer.py": "7f10dcf12df9e63e043b8e2d38803666ec7519489c1161bb12544da7e388cc3e",
+-    "model/layers/fused_diffusion_transformer.py": "51aa8b1466b52c4472b66d4a6d7a2881b879a4e1ebfd472ea04a00409bf8c67e",
++    "model/layers/fused_diffusion_transformer.py": "fd37663940abda4c7e7103b1c5c374cbfd4c8a8d825d3c094815c72ddeecf5ee",
+     "model/layers/initialize.py": "193958ecf1975453a50caec823bda0d0597ba3a35a2535f87283782368453f49",
+     "model/layers/mps_atom_attention.py": "86c955e39095915698db193308ab99a8ca8db7816bbb641eed75f63af77b8cf9",
+     "model/layers/mps_gemm.py": "02d3fd9bcffe408daac7579420ad743f2f30e305dd702db2bdd7b10aa2e69afa",
+     "model/layers/mps_linalg.py": "5733ce811d50d7864294ae72a6451a8db0081c348de3c7bee413a31dd0281a18",
+     "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+     "model/layers/mps_rowwise.py": "910044d9f7de25e108f92ddd7ea5e36beccd1930e996dadc2bff45e8264d8993",
+-    "model/layers/mps_split_gemm.py": "db13945be1f3c590558429475f893cf58d08c02416e92fc5fa995ff7b37e3175",
++    "model/layers/mps_split_gemm.py": "7bc77cdb35ca6e04dab49edb59d9b31d8e24a96e857f357b014c25c2290478b0",
+     "model/layers/msa_inference.py": "44767bae81851dd747616b517f9033bc343ac1070432e1cafffe0d6ccd92a670",
+     "model/layers/outer_product_mean.py": "4d69605d0f84850d4a751ab8248f0ad384b416d385254a76ea37f8123ecf6969",
+     "model/layers/pair_averaging.py": "5951251c8bd1dcefe34257cb97d6f827a88808b879c1122da15d53c7e52375a1",
+@@ -265,7 +265,7 @@
+     "model/layers/transition.py": "18ccc03c4a3424f926e1c59ffd0d6df99aa7785185fb33eb86b0294c98b048bf",
+     "model/layers/triangular_attention/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/triangular_attention/attention.py": "30e348adc4a453a059d975225594691b05550b175b312bd5a030288f52964c3b",
+-    "model/layers/triangular_attention/mps_kernel.py": "402fd44a9ce483dbe63137ff54dcc555f9679bdadd682d5e02ad7b9885d35563",
++    "model/layers/triangular_attention/mps_kernel.py": "7daa5b20ada1b748d7c99120e8febde5131562ca1becd3e8cea920c602fb5de5",
+     "model/layers/triangular_attention/primitives.py": "2a93422a22243f6ec5dcebde20e0ed0656c8a6addf798352da48d5ae1a068265",
+     "model/layers/triangular_attention/utils.py": "7c69159e90b2bd49bc8baf008149df764a7c3548bce519452cf1261212ba29ed",
+     "model/layers/triangular_mult.py": "a99b314cd4509015b8437db0aef639711af37f5f3a1dcc0c7d577e844d04f2ac",
+diff --git a/tests/model/layers/test_mps_split_gemm.py b/tests/model/layers/test_mps_split_gemm.py
+index 58dfe28..9c7267d 100644
+--- a/tests/model/layers/test_mps_split_gemm.py
++++ b/tests/model/layers/test_mps_split_gemm.py
+@@ -218,3 +218,26 @@ def test_triangle_attention_tensor_op_core(cls, n, monkeypatch):
+         with torch.inference_mode():  # inference tensors carry no version counter
+             assert _rel(m(x.clone(), mask.clone()).cpu(), cpu) == pytest.approx(errs["1"], rel=1e-3)
+     assert errs["1"] < 2e-3 and errs["1"] < 1.5 * errs["0"], errs
++
++
++@pytest.mark.parametrize("n", [37, 130])
++def test_token_attention_tensor_op(n):
++    """fp16 token attention on tensor ops matches the simdgroup kernel's accuracy against an fp32 reference."""
++    from boltz.model.layers.triangular_attention import mps_kernel as K
++
++    torch.manual_seed(0)
++    H, dh = 16, 48
++    qkvg = (torch.randn(1, n, 4, H, dh, device="mps") * 0.5).half()
++    q, k, v, g = (qkvg[:, :, i] for i in range(4))
++    bias = torch.randn(1, 1, H, n, n, device="mps")
++    maskb = -1e9 * (torch.rand(1, n, device="mps") < 0.1).float()
++    tb, mb = K.prep_token_bias(bias, maskb)
++    assert mps_split_gemm.token_attention_ct_ok(torch.float16, dh, tb[0])
++    out = mps_split_gemm.token_attention_ct(q, k, v, g, mb, tb[0])
++    old = K.token_attention(q, k, v, g, mb, tb[0])
++    qf, kf, vf, gf = (x.float() for x in (q, k, v, g))
++    s = torch.einsum("bihd,bjhd->bhij", qf, kf) + bias[0] + maskb[:, None, None, :]
++    ref = torch.einsum("bhij,bjhd->bihd", s.softmax(-1), vf) * torch.sigmoid(gf)
++    e_new, e_old = _rel(out.float().cpu(), ref.cpu()), _rel(old.float().cpu(), ref.cpu())
++    assert out.shape == old.shape and out.dtype == torch.float16
++    assert e_new < 1e-3 and e_new < 1.5 * e_old + 1e-5, (e_new, e_old)
+-- 
+2.50.1 (Apple Git-155)
+

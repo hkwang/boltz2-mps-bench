@@ -1,0 +1,20 @@
+s1d 1RDV 0 8s {"target": "1RDV", "pred": "bench/results/acc/s1d/1RDV_s0/boltz_results_1RDV/predictions/1RDV/1RDV_model_0.cif", "n_ca": 52, "ca_rmsd": 0.46778332371774795, "lig_FE_rmsd": 0.205367285242837, "lig_FE_m
+s1d 1RDV 1 8s {"target": "1RDV", "pred": "bench/results/acc/s1d/1RDV_s1/boltz_results_1RDV/predictions/1RDV/1RDV_model_0.cif", "n_ca": 52, "ca_rmsd": 0.4380379201006288, "lig_FE_rmsd": 0.20076848038763206, "lig_FE_
+s1d 1RDV 2 8s {"target": "1RDV", "pred": "bench/results/acc/s1d/1RDV_s2/boltz_results_1RDV/predictions/1RDV/1RDV_model_0.cif", "n_ca": 52, "ca_rmsd": 0.4224111647907082, "lig_FE_rmsd": 0.18512412373908996, "lig_FE_
+s1d 3K8Y 0 13s {"target": "3K8Y", "pred": "bench/results/acc/s1d/3K8Y_s0/boltz_results_3K8Y/predictions/3K8Y/3K8Y_model_0.cif", "n_ca": 166, "ca_rmsd": 0.27531817321876767, "lig_GNP_rmsd": 0.08878821896490781, "lig_
+s1d 3K8Y 1 12s {"target": "3K8Y", "pred": "bench/results/acc/s1d/3K8Y_s1/boltz_results_3K8Y/predictions/3K8Y/3K8Y_model_0.cif", "n_ca": 166, "ca_rmsd": 0.30125634712145, "lig_GNP_rmsd": 0.08374516997506785, "lig_GNP
+s1d 3K8Y 2 13s {"target": "3K8Y", "pred": "bench/results/acc/s1d/3K8Y_s2/boltz_results_3K8Y/predictions/3K8Y/3K8Y_model_0.cif", "n_ca": 166, "ca_rmsd": 0.3215655956843044, "lig_GNP_rmsd": 0.0930119603843272, "lig_GN
+s1d 2FZI 0 17s {"target": "2FZI", "pred": "bench/results/acc/s1d/2FZI_s0/boltz_results_2FZI/predictions/2FZI/2FZI_model_0.cif", "n_ca": 206, "ca_rmsd": 0.41833254324228586, "lig_NDP_rmsd": 0.3366939863381664, "lig_N
+s1d 2FZI 1 17s {"target": "2FZI", "pred": "bench/results/acc/s1d/2FZI_s1/boltz_results_2FZI/predictions/2FZI/2FZI_model_0.cif", "n_ca": 206, "ca_rmsd": 0.43818912378756963, "lig_NDP_rmsd": 0.35962300604158426, "lig_
+s1d 2FZI 2 17s {"target": "2FZI", "pred": "bench/results/acc/s1d/2FZI_s2/boltz_results_2FZI/predictions/2FZI/2FZI_model_0.cif", "n_ca": 206, "ca_rmsd": 0.4531737136901613, "lig_NDP_rmsd": 0.35853419445248275, "lig_N
+s1d 6F7R 0 24s {"target": "6F7R", "pred": "bench/results/acc/s1d/6F7R_s0/boltz_results_6F7R/predictions/6F7R/6F7R_model_0.cif", "n_ca": 316, "ca_rmsd": 0.2054011286958288, "lig_NAP_rmsd": 0.11049633308902625, "lig_N
+s1d 6F7R 1 25s {"target": "6F7R", "pred": "bench/results/acc/s1d/6F7R_s1/boltz_results_6F7R/predictions/6F7R/6F7R_model_0.cif", "n_ca": 316, "ca_rmsd": 0.1857428607783083, "lig_NAP_rmsd": 0.11652349375513014, "lig_N
+s1d 6F7R 2 25s {"target": "6F7R", "pred": "bench/results/acc/s1d/6F7R_s2/boltz_results_6F7R/predictions/6F7R/6F7R_model_0.cif", "n_ca": 316, "ca_rmsd": 0.1852154040011703, "lig_NAP_rmsd": 0.1147936299377615, "lig_NA
+s1d 5M13 0 42s {"target": "5M13", "pred": "bench/results/acc/s1d/5M13_s0/boltz_results_5M13/predictions/5M13/5M13_model_0.cif", "n_ca": 492, "ca_rmsd": 24.203691927973683, "chain0_ca_rmsd": 0.47355614594295364, "cha
+s1d 5M13 1 41s {"target": "5M13", "pred": "bench/results/acc/s1d/5M13_s1/boltz_results_5M13/predictions/5M13/5M13_model_0.cif", "n_ca": 492, "ca_rmsd": 24.117547487703376, "chain0_ca_rmsd": 0.5328281766464307, "chai
+s1d 5M13 2 40s {"target": "5M13", "pred": "bench/results/acc/s1d/5M13_s2/boltz_results_5M13/predictions/5M13/5M13_model_0.cif", "n_ca": 492, "ca_rmsd": 24.27652587731646, "chain0_ca_rmsd": 0.41588850061708416, "chai
+s1d pdl1_hbr35dm s0 {"n_ca": 257, "ca_rmsd": 0.34} conf=0.9699 power: 65W 72%; charging powermode=2 thermal=
+s1d pdl1_hbr35dm s1 {"n_ca": 257, "ca_rmsd": 0.45} conf=0.9706 power: 65W 72%; charging powermode=2 thermal=
+s1d pdl1_hbr35dm s2 {"n_ca": 257, "ca_rmsd": 0.47} conf=0.9705 power: 65W 72%; charging powermode=2 thermal=
+s16d pdl1_hbr35dm s1 {"n_ca": 257, "ca_rmsd": 0.45} conf=0.9705 power: 65W 72%; charging powermode=2 thermal=
+s16d pdl1_hbr35dm s2 {"n_ca": 257, "ca_rmsd": 0.47} conf=0.9705 power: 65W 72%; charging powermode=2 thermal=

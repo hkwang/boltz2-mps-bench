@@ -1,0 +1,17 @@
+step,commits,label,config,target,after_s,after_min_s,after_max_s,source
+stock,2d3f8ac,Stock Boltz-2,stock,l0092_gal,29.68,29.53,30.59,"bench/results/cli/stock_b (2026-12-07 session, back to back with s32j)"
+stock,2d3f8ac,Stock Boltz-2,stock,pdl1_hbr35dm,56.33,56.09,56.33,"bench/results/cli/stock_b (2026-12-07 session, back to back with s32j)"
+1,32d6913…10ee45f,Metal kernels for attention and the denoiser; faster start-up,head32 @10ee45f,l0092_gal,12.8,12.7,12.9,FINDINGS.md end-to-end table
+1,32d6913…10ee45f,Metal kernels for attention and the denoiser; faster start-up,head32 @10ee45f,pdl1_hbr35dm,30.6,30.5,30.6,FINDINGS.md end-to-end table
+2,ac7c460,fp32 matrix multiplies on the matrix units (split-fp16),s32,l0092_gal,12.0,,,FINDINGS.md split-fp16 table (s32)
+2,ac7c460,fp32 matrix multiplies on the matrix units (split-fp16),s32,pdl1_hbr35dm,23.4,,,FINDINGS.md split-fp16 table (s32)
+3,"d4a5c07, 10ee45f (switch)",Fused fp32 denoiser kernels + denoiser cache switched on,s32d,l0092_gal,12.0,,,FINDINGS.md split-fp16 table (s32d)
+3,"d4a5c07, 10ee45f (switch)",Fused fp32 denoiser kernels + denoiser cache switched on,s32d,pdl1_hbr35dm,21.7,,,FINDINGS.md split-fp16 table (s32d)
+4,"682ad81, 627ff97",Fused residual adds; no CPU-GPU syncs per diffusion step,s32g,l0092_gal,10.7,10.7,10.8,FINDINGS.md host syncs (s32g)
+4,"682ad81, 627ff97",Fused residual adds; no CPU-GPU syncs per diffusion step,s32g,pdl1_hbr35dm,19.4,19.4,19.4,FINDINGS.md host syncs (s32g)
+5,"6c7d301, 2c86aad",Faster cold start; vectorised result stores,s32h,l0092_gal,8.91,8.9,9.8,bench/results/cli/s32h
+5,"6c7d301, 2c86aad",Faster cold start; vectorised result stores,s32h,pdl1_hbr35dm,16.76,16.69,16.86,bench/results/cli/s32h
+6,0b42ef1…ca28526,Fused atom attention; lazy imports; weights read straight to the GPU,s32i,l0092_gal,7.56,7.43,8.25,bench/results/cli/s32i
+6,0b42ef1…ca28526,Fused atom attention; lazy imports; weights read straight to the GPU,s32i,pdl1_hbr35dm,14.73,14.72,14.92,bench/results/cli/s32i
+7,6786dd7,Fused pair-bias kernel,s32j,l0092_gal,7.56,7.54,7.70,"bench/results/cli/s32j_b (2026-12-07 session, back to back with stock)"
+7,6786dd7,Fused pair-bias kernel,s32j,pdl1_hbr35dm,14.74,14.60,15.09,"bench/results/cli/s32j_b (2026-12-07 session, back to back with stock)"

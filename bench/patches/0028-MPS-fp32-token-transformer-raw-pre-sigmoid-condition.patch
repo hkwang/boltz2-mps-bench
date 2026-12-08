@@ -1,0 +1,235 @@
+From 4581bf752516fb401bd1416cb435b529d28d4ad4 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 05:47:34 -0800
+Subject: [PATCH 28/36] MPS fp32 token transformer: raw (pre-sigmoid)
+ conditioning in the row-wise kernels too
+
+1/(1+exp(-x)) equals torch.sigmoid on MPS for all 2^32 fp32 inputs (checked
+exhaustively), so the fp32 path also skips the sigmoid/contiguous passes over
+the per-step conditioning. Bitwise identical CIFs (s32c vs s32h, l0092 and
+pdl1 seed 0); l0092 fp32 score call 16.7 -> 16.5 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../layers/fused_diffusion_transformer.py     | 12 ++--
+ src/boltz/model/layers/mps_rowwise.py         | 59 +++++++++++--------
+ src/boltz/upstream/contract.json              |  4 +-
+ tests/model/layers/test_mps_token_kernels.py  | 13 ++--
+ 4 files changed, 51 insertions(+), 37 deletions(-)
+
+diff --git a/src/boltz/model/layers/fused_diffusion_transformer.py b/src/boltz/model/layers/fused_diffusion_transformer.py
+index f0b570f..2ab8850 100644
+--- a/src/boltz/model/layers/fused_diffusion_transformer.py
++++ b/src/boltz/model/layers/fused_diffusion_transformer.py
+@@ -234,9 +234,9 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
+     a = a.float().contiguous().clone()
+     s = s.float()
+     sn = F.layer_norm(s, (D,), eps=s_eps)
+-    # fp16 without tensor-op GEMMs: the row-wise kernels read the fp16 conditioning
+-    # directly and apply the sigmoids themselves (bitwise equal to the fp32 chain below).
+-    raw = mm == torch.float16 and not gemm
++    # fp16/fp32 without tensor-op GEMMs: the row-wise kernels read the matmul outputs
++    # directly and apply the sigmoids themselves (bitwise equal to the chain below).
++    raw = mm in (torch.float16, torch.float32) and not gemm
+     if raw:
+         mod = F_linear(sn.to(mm), w_sn, b_sn).view(B, N, L, 4, D)
+         gates = F_linear(s.to(mm), w_sr, b_sr).view(B, N, L, 2, D)
+@@ -245,7 +245,7 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
+         mod = F_linear(sn.to(mm), w_sn, b_sn).float().view(B, N, L, 4, D)
+         gates = torch.sigmoid(F_linear(s.to(mm), w_sr, b_sr).float()).view(B, N, L, 2, D)
+         scales = torch.sigmoid(mod[:, :, :, 0::2]).contiguous()  # [B, N, L, 2, D]
+-    x = ln_mod(a, mod[:, :, 0, 1], scales[:, :, 0, 0], a_eps, mm)
++    x = ln_mod(a, mod[:, :, 0, 1], scales[:, :, 0, 0], a_eps, mm, raw)
+     for i in range(L):
+         if gemm:
+             qkvg = mps_gemm.linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
+@@ -260,10 +260,10 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
+                 x = ln_mod(a, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps, mm)
+             continue
+         y = F_linear(o, w_o[i])
+-        x = resid_ln_mod(a, gates[:, :, i, 0], y, mod[:, :, i, 3], scales[:, :, i, 1], a_eps)
++        x = resid_ln_mod(a, gates[:, :, i, 0], y, mod[:, :, i, 3], scales[:, :, i, 1], a_eps, raw)
+         y = F_linear(swiglu(F_linear(x, w_h[i])), w_out[i])
+         if i + 1 < L:
+-            x = resid_ln_mod(a, gates[:, :, i, 1], y, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps)
++            x = resid_ln_mod(a, gates[:, :, i, 1], y, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps, raw)
+         else:
+             gate = torch.sigmoid(gates[:, :, i, 1].float()) if raw else gates[:, :, i, 1]
+             a = torch.addcmul(a, gate, y.float())
+diff --git a/src/boltz/model/layers/mps_rowwise.py b/src/boltz/model/layers/mps_rowwise.py
+index 9062938..fdf14ac 100644
+--- a/src/boltz/model/layers/mps_rowwise.py
++++ b/src/boltz/model/layers/mps_rowwise.py
+@@ -34,13 +34,15 @@ inline float tg_sum(float v, threadgroup float* sh, ushort tid, ushort sg, ushor
+ 
+ // P: 0 D, 1 eps-bits(unused), 2 a row stride, 3 shift row stride, 4 scale row stride,
+ //    5 gate row stride, 6 y row stride, 7 out row stride
+-// C = float: gate/shift/scale are used as given. C = half ("raw" conditioning): they are the
+-// fp16 matmul outputs and gate/scale get sigmoid applied here (1/(1+exp(-x)) on the fp32 value,
+-// bitwise equal to torch.sigmoid(x.float()) on MPS for every fp16 x).
+-template <typename C> inline float cond_sig(C v) { return float(v); }
+-template <> inline float cond_sig<half>(half v) { const float x = float(v); return 1.0f / (1.0f + exp(-x)); }
++// SIG = false: gate/shift/scale (type C) are used as given. SIG = true ("raw" conditioning): they
++// are the matmul outputs (fp16 or fp32) and gate/scale get sigmoid applied here: 1/(1+exp(-x)) on
++// the fp32 value, bitwise equal to torch.sigmoid(x.float()) on MPS for every fp16 and fp32 x.
++template <typename C, bool SIG> inline float cond_sig(C v) {
++    const float x = float(v);
++    return SIG ? 1.0f / (1.0f + exp(-x)) : x;
++}
+ 
+-template <typename T, bool RESID, typename C>
++template <typename T, bool RESID, typename C, bool SIG>
+ kernel void ln_mod(device float* a [[buffer(0)]],
+                    device const C* gate [[buffer(1)]],
+                    device const T* y [[buffer(2)]],
+@@ -67,7 +69,7 @@ kernel void ln_mod(device float* a [[buffer(0)]],
+         if (c < D) {
+             v = ar[c];
+             if (RESID) {
+-                v += cond_sig<C>(gate[row * P[5] + c]) * float(y[row * P[6] + c]);
++                v += cond_sig<C, SIG>(gate[row * P[5] + c]) * float(y[row * P[6] + c]);
+                 ar[c] = v;
+             }
+         }
+@@ -85,7 +87,7 @@ kernel void ln_mod(device float* a [[buffer(0)]],
+ #pragma unroll
+     for (int e = 0; e < MAXE; ++e) {
+         int c = tid + e * TG;
+-        if (c < D) out[row * P[7] + c] = T(fma(cond_sig<C>(scale[row * P[4] + c]), (x[e] - mean) * rstd, float(shift[row * P[3] + c])));
++        if (c < D) out[row * P[7] + c] = T(fma(cond_sig<C, SIG>(scale[row * P[4] + c]), (x[e] - mean) * rstd, float(shift[row * P[3] + c])));
+     }
+ }
+ 
+@@ -105,10 +107,12 @@ kernel void swiglu(device const T* h [[buffer(0)]],
+ }
+ 
+ #define INST(TN, T) \
+-template [[host_name("ln_mod_" TN)]] kernel void ln_mod<T, false, float>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+-template [[host_name("resid_ln_mod_" TN)]] kernel void ln_mod<T, true, float>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+-template [[host_name("ln_mod_raw_" TN)]] kernel void ln_mod<T, false, half>(device float*, device const half*, device const T*, device const half*, device const half*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+-template [[host_name("resid_ln_mod_raw_" TN)]] kernel void ln_mod<T, true, half>(device float*, device const half*, device const T*, device const half*, device const half*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
++template [[host_name("ln_mod_" TN)]] kernel void ln_mod<T, false, float, false>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
++template [[host_name("resid_ln_mod_" TN)]] kernel void ln_mod<T, true, float, false>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
++template [[host_name("ln_mod_raw_" TN)]] kernel void ln_mod<T, false, half, true>(device float*, device const half*, device const T*, device const half*, device const half*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
++template [[host_name("resid_ln_mod_raw_" TN)]] kernel void ln_mod<T, true, half, true>(device float*, device const half*, device const T*, device const half*, device const half*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
++template [[host_name("ln_mod_raw32_" TN)]] kernel void ln_mod<T, false, float, true>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
++template [[host_name("resid_ln_mod_raw32_" TN)]] kernel void ln_mod<T, true, float, true>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+ template [[host_name("swiglu_" TN)]] kernel void swiglu<T>(device const T*, device T*, constant long*, uint2);
+ 
+ INST("f32", float)
+@@ -147,7 +151,7 @@ def _rows(t: torch.Tensor) -> tuple[int, int]:
+     return rows, stride
+ 
+ 
+-def _launch(a, gate, y, shift, scale, eps, out_dtype, resid):  # noqa: ANN001, ANN202
++def _launch(a, gate, y, shift, scale, eps, out_dtype, resid, raw=False):  # noqa: ANN001, ANN202
+     D = a.shape[-1]
+     rows, sa = _rows(a)
+     out = torch.empty(a.shape, device=a.device, dtype=out_dtype)
+@@ -156,10 +160,13 @@ def _launch(a, gate, y, shift, scale, eps, out_dtype, resid):  # noqa: ANN001, A
+     sg = _rows(gate)[1] if resid else 0
+     sy = _rows(y)[1] if resid else 0
+     P = [D, 0, sa, ss, sc, sg, sy, D]
+-    raw = shift.dtype == torch.float16
+-    if raw and not (scale.dtype == torch.float16 and (not resid or gate.dtype == torch.float16)):
+-        raise ValueError("raw (fp16) conditioning needs fp16 gate, shift and scale")
+-    name = ("resid_ln_mod_" if resid else "ln_mod_") + ("raw_" if raw else "") + _DT[out_dtype]
++    cdt = shift.dtype
++    if cdt == torch.float16:
++        raw = True  # fp16 conditioning is always raw (pre-sigmoid)
++    if cdt not in (torch.float16, torch.float32) or scale.dtype != cdt or (resid and gate.dtype != cdt):
++        raise ValueError("gate, shift and scale must all be fp32, or all fp16 (raw)")
++    tag = ("raw_" if cdt == torch.float16 else "raw32_") if raw else ""
++    name = ("resid_ln_mod_" if resid else "ln_mod_") + tag + _DT[out_dtype]
+     getattr(_lib(), name)(
+         a, gate if resid else shift, y if resid else out, shift, scale, out, P, float(eps),
+         threads=(rows * 256, 1, 1), group_size=(256, 1, 1),
+@@ -167,14 +174,20 @@ def _launch(a, gate, y, shift, scale, eps, out_dtype, resid):  # noqa: ANN001, A
+     return out
+ 
+ 
+-def ln_mod(a, shift, scale, eps, out_dtype):  # noqa: ANN001, ANN201
+-    """shift + scale * LayerNorm(a) (no affine), written in out_dtype."""
+-    return _launch(a, None, None, shift, scale, eps, out_dtype, False)
++def ln_mod(a, shift, scale, eps, out_dtype, raw=False):  # noqa: ANN001, ANN201
++    """shift + scale * LayerNorm(a) (no affine), written in out_dtype.
++
++    raw: ``scale`` is pre-sigmoid (implied for fp16 conditioning).
++    """
++    return _launch(a, None, None, shift, scale, eps, out_dtype, False, raw)
++
+ 
++def resid_ln_mod(a, gate, y, shift, scale, eps, raw=False):  # noqa: ANN001, ANN201
++    """a += gate * y in place; returns shift + scale * LayerNorm(a) in y's dtype.
+ 
+-def resid_ln_mod(a, gate, y, shift, scale, eps):  # noqa: ANN001, ANN201
+-    """a += gate * y in place; returns shift + scale * LayerNorm(a) in y's dtype."""
+-    return _launch(a, gate, y, shift, scale, eps, y.dtype, True)
++    raw: ``gate`` and ``scale`` are pre-sigmoid (implied for fp16 conditioning).
++    """
++    return _launch(a, gate, y, shift, scale, eps, y.dtype, True, raw)
+ 
+ 
+ def swiglu(h):  # noqa: ANN001, ANN201
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index cc7af64..4b2b2a2 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -248,13 +248,13 @@
+     "model/layers/denoiser_inference.py": "629f51038c8b2518b074f4efa8dfff13319d25f09d671975610fd0bab8e1b95d",
+     "model/layers/dropout.py": "cb22161a9683a8d9d16866f4fd3d1ece2cce663e2e4ed738bcd3bd23f47a77b6",
+     "model/layers/flashpairformer.py": "7f10dcf12df9e63e043b8e2d38803666ec7519489c1161bb12544da7e388cc3e",
+-    "model/layers/fused_diffusion_transformer.py": "fd7af0bd4e17badfd86a69b7e3a2a281e50fa2906aff89a106ee9e6fa320e1d1",
++    "model/layers/fused_diffusion_transformer.py": "51aa8b1466b52c4472b66d4a6d7a2881b879a4e1ebfd472ea04a00409bf8c67e",
+     "model/layers/initialize.py": "803748c97af60dbb0e19282a2508ba0205a4a9dcb3764e12357a933f0f36d964",
+     "model/layers/mps_atom_attention.py": "86c955e39095915698db193308ab99a8ca8db7816bbb641eed75f63af77b8cf9",
+     "model/layers/mps_gemm.py": "02d3fd9bcffe408daac7579420ad743f2f30e305dd702db2bdd7b10aa2e69afa",
+     "model/layers/mps_linalg.py": "5733ce811d50d7864294ae72a6451a8db0081c348de3c7bee413a31dd0281a18",
+     "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+-    "model/layers/mps_rowwise.py": "c44cfb99ab97f64530c5dc2470e0b904f5a72ed29726b25cced9e2959010c8ff",
++    "model/layers/mps_rowwise.py": "910044d9f7de25e108f92ddd7ea5e36beccd1930e996dadc2bff45e8264d8993",
+     "model/layers/mps_split_gemm.py": "3d03157bba82a997de0daa9bd7e72647b4d1f49a7010beb103f31775fa079ea9",
+     "model/layers/msa_inference.py": "44767bae81851dd747616b517f9033bc343ac1070432e1cafffe0d6ccd92a670",
+     "model/layers/outer_product_mean.py": "4d69605d0f84850d4a751ab8248f0ad384b416d385254a76ea37f8123ecf6969",
+diff --git a/tests/model/layers/test_mps_token_kernels.py b/tests/model/layers/test_mps_token_kernels.py
+index 85bb07d..b7b77a1 100644
+--- a/tests/model/layers/test_mps_token_kernels.py
++++ b/tests/model/layers/test_mps_token_kernels.py
+@@ -59,27 +59,28 @@ def test_rowwise(dtype):
+ 
+ 
+ 
++@pytest.mark.parametrize("cond", [torch.float16, torch.float32])
+ @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+-def test_rowwise_raw_conditioning_is_bitwise(dtype):
+-    """fp16 gate/shift/scale with in-kernel sigmoid == the fp32 sigmoid(x.float()) inputs, bit for bit."""
++def test_rowwise_raw_conditioning_is_bitwise(dtype, cond):
++    """Pre-sigmoid gate/scale with in-kernel sigmoid == torch.sigmoid(x.float()) inputs, bit for bit."""
+     from boltz.model.layers import mps_rowwise as R
+ 
+     torch.manual_seed(0)
+     B, N, L, D = 1, 135, 3, 768
+-    mod = (torch.randn(B, N, L, 4, D, device=DEV) * 4).half()
+-    gates = (torch.randn(B, N, L, 2, D, device=DEV) * 4).half()
++    mod = (torch.randn(B, N, L, 4, D, device=DEV) * 4).to(cond)
++    gates = (torch.randn(B, N, L, 2, D, device=DEV) * 4).to(cond)
+     a = torch.randn(B, N, D, device=DEV) * 3 + 1
+     modf, gatesf = mod.float(), torch.sigmoid(gates.float())
+     scales = torch.sigmoid(modf[:, :, :, 0::2]).contiguous()
+ 
+     ref = R.ln_mod(a, modf[:, :, 1, 1], scales[:, :, 1, 0], 1e-5, dtype)
+-    out = R.ln_mod(a, mod[:, :, 1, 1], mod[:, :, 1, 0], 1e-5, dtype)
++    out = R.ln_mod(a, mod[:, :, 1, 1], mod[:, :, 1, 0], 1e-5, dtype, raw=True)
+     assert torch.equal(out, ref)
+ 
+     y = torch.randn(B, N, D, device=DEV, dtype=dtype)
+     a_ref, a_raw = a.clone(), a.clone()
+     ref = R.resid_ln_mod(a_ref, gatesf[:, :, 2, 1], y, modf[:, :, 2, 3], scales[:, :, 2, 1], 1e-5)
+-    out = R.resid_ln_mod(a_raw, gates[:, :, 2, 1], y, mod[:, :, 2, 3], mod[:, :, 2, 2], 1e-5)
++    out = R.resid_ln_mod(a_raw, gates[:, :, 2, 1], y, mod[:, :, 2, 3], mod[:, :, 2, 2], 1e-5, raw=True)
+     assert torch.equal(a_raw, a_ref)
+     assert torch.equal(out, ref)
+ 
+-- 
+2.50.1 (Apple Git-155)
+

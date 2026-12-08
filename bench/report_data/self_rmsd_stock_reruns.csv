@@ -1,0 +1,13 @@
+target,kind,a,b,ca_rmsd_A,ca_rmsd_all_A
+l0092_gal,"repeat run, same seed 0",timing run r0,timing run r1,0.0,0.0
+l0092_gal,"repeat run, same seed 0",timing run r0,timing run r2,0.0,0.0
+l0092_gal,"repeat run, same seed 0",timing run r0,seed-sweep run,0.0,0.0
+l0092_gal,"repeat run, same seed 0",timing run r1,timing run r2,0.0,0.0
+l0092_gal,"repeat run, same seed 0",timing run r1,seed-sweep run,0.0,0.0
+l0092_gal,"repeat run, same seed 0",timing run r2,seed-sweep run,0.0,0.0
+pdl1_hbr35dm,"repeat run, same seed 0",timing run r0,timing run r1,0.0,0.0
+pdl1_hbr35dm,"repeat run, same seed 0",timing run r0,timing run r2,0.0,0.0
+pdl1_hbr35dm,"repeat run, same seed 0",timing run r0,seed-sweep run,0.0,0.0
+pdl1_hbr35dm,"repeat run, same seed 0",timing run r1,timing run r2,0.0,0.0
+pdl1_hbr35dm,"repeat run, same seed 0",timing run r1,seed-sweep run,0.0,0.0
+pdl1_hbr35dm,"repeat run, same seed 0",timing run r2,seed-sweep run,0.0,0.0

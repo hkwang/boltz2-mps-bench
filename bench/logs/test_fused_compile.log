@@ -1,0 +1,4 @@
+eager: 42.6 ms
+fused fp16: 19.8 ms  max|d| 7.26e-02
+compile 0.0s
+fused fp16 compiled: 17.1 ms  max|d| vs eager 5.10e-02 vs fused 3.68e-02

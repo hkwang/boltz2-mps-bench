@@ -1,0 +1,4 @@
+first call (compile) 13.9s
+2nd call 37.5 ms
+compiled fp32: 36.7 ms/call
+max|d| vs eager fp32: 7.081031799316406e-05

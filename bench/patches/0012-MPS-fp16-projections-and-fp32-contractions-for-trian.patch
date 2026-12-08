@@ -1,0 +1,339 @@
+From e791ecf4ccd78140b00c49397103517e229fe65b Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Sun, 6 Dec 2026 20:56:39 -0800
+Subject: [PATCH 12/36] MPS: fp16 projections and fp32 contractions for
+ triangle updates in a bf16 trunk
+
+With BOLTZ_MPS_PRECISION=bf16-mixed, l0092_gal (single sequence) folds
+into a wrong structure (7.6 A Ca RMSD to the A100 fold vs 1.1-1.2 A in
+fp32); tiny perturbations flip even the stock bf16 trunk there, while
+the fp32 trunk never flips. Forcing module groups to fp32 showed the
+triangle updates are the sensitive part, and within them the bf16
+projections (not the contractions).
+
+BOLTZ_MPS_TRIANGLE_PRECISION=fp16 runs triangle multiplication and
+triangle attention with fp16 autocast on fp32 inputs and contracts (the
+triangle einsum, the attention core) in fp32; the rest of the trunk
+stays bf16. l0092 lands in the right fold in 6/6 perturbed runs. Read at
+model build; applies only on MPS under bf16 autocast, so fp32 runs are
+bit-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/model/layers/mps_precision.py       | 66 +++++++++++++++++++
+ .../layers/triangular_attention/attention.py  |  4 ++
+ .../layers/triangular_attention/primitives.py | 23 ++++---
+ src/boltz/model/layers/triangular_mult.py     | 17 ++++-
+ src/boltz/upstream/contract.json              |  7 +-
+ tests/model/layers/test_mps_precision.py      | 63 ++++++++++++++++++
+ 6 files changed, 167 insertions(+), 13 deletions(-)
+ create mode 100644 src/boltz/model/layers/mps_precision.py
+ create mode 100644 tests/model/layers/test_mps_precision.py
+
+diff --git a/src/boltz/model/layers/mps_precision.py b/src/boltz/model/layers/mps_precision.py
+new file mode 100644
+index 0000000..2db376e
+--- /dev/null
++++ b/src/boltz/model/layers/mps_precision.py
+@@ -0,0 +1,66 @@
++"""Triangle-op precision inside a bf16-autocast trunk on MPS.
++
++With BOLTZ_MPS_PRECISION=bf16-mixed, the pair representation entering the triangle
++multiplication and triangle attention updates is rounded to bf16 (7 mantissa bits). On
++some single-sequence inputs that leaves the trunk on a knife edge: l0092_gal folds into a
++wrong structure (7.6 A Ca RMSD) for most tiny perturbations, while the fp32 trunk never
++does. BOLTZ_MPS_TRIANGLE_PRECISION=fp16 runs the triangle updates' projections with fp16
++autocast (10 mantissa bits) on fp32 inputs and their contractions (the triangle einsum and
++the attention core) in fp32, which keeps the fold robust (6/6 perturbed runs) at close to
++bf16 speed. Everything else in the trunk stays bf16.
++
++The setting is read when the model is built and only applies on MPS while bf16 autocast is
++active, so fp32 runs and autocast-disabled regions are unchanged.
++"""
++
++from __future__ import annotations
++
++import functools
++import os
++
++import torch
++
++ENV_VAR = "BOLTZ_MPS_TRIANGLE_PRECISION"
++
++
++def triangle_fp16_requested() -> bool:
++    value = os.environ.get(ENV_VAR, "").strip().lower()
++    if value in ("", "0", "off", "bf16", "default"):
++        return False
++    if value == "fp16":
++        return True
++    msg = f"{ENV_VAR} must be 'fp16' or unset, got {value!r}"
++    raise ValueError(msg)
++
++
++def active(module: torch.nn.Module, x: torch.Tensor) -> bool:
++    """True if ``module`` (built with the setting on) should use fp16 projections now."""
++    return (
++        getattr(module, "_mps_triangle_fp16", False)
++        and x.device.type == "mps"
++        and torch.is_autocast_enabled("mps")
++        and torch.get_autocast_dtype("mps") == torch.bfloat16
++    )
++
++
++def fp32_core(module: torch.nn.Module, x: torch.Tensor) -> bool:
++    """True inside a triangle update running with fp16 projections: contract in fp32."""
++    return (
++        getattr(module, "_mps_triangle_fp16", False)
++        and x.device.type == "mps"
++        and torch.is_autocast_enabled("mps")
++    )
++
++
++def fp16_projections(forward):  # noqa: ANN001, ANN201
++    """Run a triangle update's forward under fp16 autocast with fp32 inputs and output."""
++
++    @functools.wraps(forward)
++    def wrapped(self, x, *args, **kwargs):  # noqa: ANN001, ANN202
++        if not active(self, x):
++            return forward(self, x, *args, **kwargs)
++        with torch.autocast("mps", dtype=torch.float16):
++            out = forward(self, x.float(), *args, **kwargs)
++        return out.float()
++
++    return wrapped
+diff --git a/src/boltz/model/layers/triangular_attention/attention.py b/src/boltz/model/layers/triangular_attention/attention.py
+index f013bbb..c275b4b 100644
+--- a/src/boltz/model/layers/triangular_attention/attention.py
++++ b/src/boltz/model/layers/triangular_attention/attention.py
+@@ -19,6 +19,7 @@ from typing import Optional
+ import torch
+ import torch.nn as nn
+ 
++from boltz.model.layers import mps_precision
+ from boltz.model.layers.triangular_attention.primitives import (
+     Attention,
+     LayerNorm,
+@@ -56,6 +57,8 @@ class TriangleAttention(nn.Module):
+         self.mha = Attention(
+             self.c_in, self.c_in, self.c_in, self.c_hidden, self.no_heads
+         )
++        self._mps_triangle_fp16 = mps_precision.triangle_fp16_requested()
++        self.mha._mps_triangle_fp16 = self._mps_triangle_fp16
+ 
+     @torch.jit.ignore
+     def _chunk(
+@@ -109,6 +112,7 @@ class TriangleAttention(nn.Module):
+             _out=None,
+         )
+ 
++    @mps_precision.fp16_projections
+     def forward(
+         self,
+         x: torch.Tensor,
+diff --git a/src/boltz/model/layers/triangular_attention/primitives.py b/src/boltz/model/layers/triangular_attention/primitives.py
+index a266e8f..b92c053 100644
+--- a/src/boltz/model/layers/triangular_attention/primitives.py
++++ b/src/boltz/model/layers/triangular_attention/primitives.py
+@@ -22,7 +22,7 @@ import torch.nn.functional as F
+ from einops import rearrange
+ from torch import nn
+ 
+-from boltz.model.layers import flashpairformer, initialize
++from boltz.model.layers import flashpairformer, initialize, mps_precision
+ from boltz.model.layers.triangular_attention import mps_kernel
+ from boltz.model.layers.triangular_attention.utils import (
+     flatten_final_dims,
+@@ -451,14 +451,12 @@ class Attention(nn.Module):
+                 # q is pre-scaled (either by _prep_qkv when use_kernels=False,
+                 # or by the fallback branch above), so pass scale=1.0 in SDPA.
+                 o = _attention_sdpa(q, k, v, biases)
++            elif mps_precision.fp32_core(self, q):
++                # fp16 projections inside a bf16 trunk: attend in fp32
++                with torch.autocast("mps", enabled=False):
++                    o = _attention_core(q.float(), k.float(), v.float(), [b.float() for b in biases])
+             else:
+-                kargs = mps_kernel.as_kernel_args(q, k, v, biases)
+-                if kargs is not None:
+-                    o = mps_kernel.mps_tri_attention(*kargs)
+-                    if q.dim() == 4:
+-                        o = o.squeeze(0)
+-                else:
+-                    o = _attention(q, k, v, biases)
++                o = _attention_core(q, k, v, biases)
+ 
+         o = o.transpose(-2, -3)
+ 
+@@ -467,6 +465,15 @@ class Attention(nn.Module):
+         return o
+ 
+ 
++def _attention_core(q, k, v, biases):  # noqa: ANN001, ANN202
++    """The Metal kernel on MPS when it applies, else the PyTorch path."""
++    kargs = mps_kernel.as_kernel_args(q, k, v, biases)
++    if kargs is None:
++        return _attention(q, k, v, biases)
++    o = mps_kernel.mps_tri_attention(*kargs)
++    return o.squeeze(0) if q.dim() == 4 else o
++
++
+ def _trifast_attn(q, k, v, biases):
+     orig_n_dims = len(q.shape)
+ 
+diff --git a/src/boltz/model/layers/triangular_mult.py b/src/boltz/model/layers/triangular_mult.py
+index 29dfa82..1d25bae 100644
+--- a/src/boltz/model/layers/triangular_mult.py
++++ b/src/boltz/model/layers/triangular_mult.py
+@@ -6,6 +6,7 @@ from torch import Tensor, nn
+ 
+ from boltz.model.layers import flashpairformer
+ from boltz.model.layers import initialize as init
++from boltz.model.layers import mps_precision
+ 
+ 
+ @torch.compiler.disable
+@@ -113,7 +114,9 @@ class TriangleMultiplicationOutgoing(nn.Module):
+ 
+         init.final_init_(self.p_out.weight)
+         init.gating_init_(self.g_out.weight)
++        self._mps_triangle_fp16 = mps_precision.triangle_fp16_requested()
+ 
++    @mps_precision.fp16_projections
+     def forward(self, x: Tensor, mask: Tensor, use_kernels: bool = False) -> Tensor:
+         """Perform a forward pass.
+ 
+@@ -162,7 +165,11 @@ class TriangleMultiplicationOutgoing(nn.Module):
+         a, b = torch.chunk(x.float(), 2, dim=-1)
+ 
+         # Triangular projection
+-        x = torch.einsum("bikd,bjkd->bijd", a, b)
++        if mps_precision.fp32_core(self, a):
++            with torch.autocast("mps", enabled=False):
++                x = torch.einsum("bikd,bjkd->bijd", a, b)
++        else:
++            x = torch.einsum("bikd,bjkd->bijd", a, b)
+ 
+         # Output gating
+         x = self.p_out(self.norm_out(x)) * self.g_out(x_in).sigmoid()
+@@ -203,7 +210,9 @@ class TriangleMultiplicationIncoming(nn.Module):
+ 
+         init.final_init_(self.p_out.weight)
+         init.gating_init_(self.g_out.weight)
++        self._mps_triangle_fp16 = mps_precision.triangle_fp16_requested()
+ 
++    @mps_precision.fp16_projections
+     def forward(self, x: Tensor, mask: Tensor, use_kernels: bool = False) -> Tensor:
+         """Perform a forward pass.
+ 
+@@ -252,7 +261,11 @@ class TriangleMultiplicationIncoming(nn.Module):
+         a, b = torch.chunk(x.float(), 2, dim=-1)
+ 
+         # Triangular projection
+-        x = torch.einsum("bkid,bkjd->bijd", a, b)
++        if mps_precision.fp32_core(self, a):
++            with torch.autocast("mps", enabled=False):
++                x = torch.einsum("bkid,bkjd->bijd", a, b)
++        else:
++            x = torch.einsum("bkid,bkjd->bijd", a, b)
+ 
+         # Output gating
+         x = self.p_out(self.norm_out(x)) * self.g_out(x_in).sigmoid()
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index e45308c..e86b1c3 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -250,6 +250,7 @@
+     "model/layers/fused_diffusion_transformer.py": "7968ca85b76ee47c4f0157a03f1a443d032d0548389c262a85de3f86bd8b1bd9",
+     "model/layers/initialize.py": "803748c97af60dbb0e19282a2508ba0205a4a9dcb3764e12357a933f0f36d964",
+     "model/layers/mps_gemm.py": "14f5741bc65b89874ee4a9f158f4b843916db5737f6a47af2b2a1be9d38850f4",
++    "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+     "model/layers/mps_rowwise.py": "988391f40c3f4a6b9dc313c0364c6b3ac2284ac99772a57b0510b84e83c83c97",
+     "model/layers/msa_inference.py": "44767bae81851dd747616b517f9033bc343ac1070432e1cafffe0d6ccd92a670",
+     "model/layers/outer_product_mean.py": "4d69605d0f84850d4a751ab8248f0ad384b416d385254a76ea37f8123ecf6969",
+@@ -259,11 +260,11 @@
+     "model/layers/structure_checks.py": "21c93ee2baa02cb3c4d48fb1141dcff0605e08e3cb8ab0941d1a4a741f6c955b",
+     "model/layers/transition.py": "fdbc076809e06abe1562a0badfaa6f38e0bafde0a7c9d5e8daf2ef10a1065f9c",
+     "model/layers/triangular_attention/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+-    "model/layers/triangular_attention/attention.py": "4bc2a53c4e05d31d0ee532f1907902512644b008f6a742589af8d2459e17f1d2",
++    "model/layers/triangular_attention/attention.py": "7d769325e16eff169229ffdea854825954f2197f68277829192897f3576873d8",
+     "model/layers/triangular_attention/mps_kernel.py": "86c01e342c1a48a94f9dc09269340cc9499af2cef5b1ddc844c6e87d88e9a885",
+-    "model/layers/triangular_attention/primitives.py": "ded4ececc37b48c5a1c751e292f640af67c65002ad00fc909a23910448e18000",
++    "model/layers/triangular_attention/primitives.py": "2a93422a22243f6ec5dcebde20e0ed0656c8a6addf798352da48d5ae1a068265",
+     "model/layers/triangular_attention/utils.py": "7c69159e90b2bd49bc8baf008149df764a7c3548bce519452cf1261212ba29ed",
+-    "model/layers/triangular_mult.py": "4e9e799ecfc97180debc74ea77a7f2c2bfbfdb0b55f0f62bc89cf4edbbb2fcdd",
++    "model/layers/triangular_mult.py": "3173b7b0f9a902fd7e51273685ba9312eb522b8a75f306bccd7b8fdc02d1c361",
+     "model/loss/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/loss/bfactor.py": "df8a367c07189257baee107b1d9c99ecae06d106dc72cceb5de0c1a1a0cd05df",
+     "model/loss/confidence.py": "ca018acad7e8a7ccf05e58dd9625623f45c62816e70a03dc076e5fbf53d47808",
+diff --git a/tests/model/layers/test_mps_precision.py b/tests/model/layers/test_mps_precision.py
+new file mode 100644
+index 0000000..c2087ce
+--- /dev/null
++++ b/tests/model/layers/test_mps_precision.py
+@@ -0,0 +1,63 @@
++"""BOLTZ_MPS_TRIANGLE_PRECISION=fp16: fp16 projections and fp32 contractions in a bf16 trunk."""
++
++import pytest
++import torch
++
++from boltz.model.layers import mps_precision
++from boltz.model.layers.triangular_attention.attention import TriangleAttention
++from boltz.model.layers.triangular_mult import (
++    TriangleMultiplicationIncoming,
++    TriangleMultiplicationOutgoing,
++)
++
++pytestmark = [
++    pytest.mark.mps,
++    pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
++]
++
++
++def _build(cls, flag, monkeypatch):
++    if flag:
++        monkeypatch.setenv(mps_precision.ENV_VAR, "fp16")
++    else:
++        monkeypatch.delenv(mps_precision.ENV_VAR, raising=False)
++    torch.manual_seed(0)
++    if cls is TriangleAttention:
++        m = TriangleAttention(128, 32, 4)
++    else:
++        m = cls(128)
++    with torch.no_grad():
++        for p in m.parameters():
++            p.normal_(0, 0.1)
++    return m.to("mps").eval()
++
++
++def _call(m, x, mask):
++    return m(x, mask=mask) if isinstance(m, TriangleAttention) else m(x, mask)
++
++
++@pytest.mark.parametrize(
++    "cls", [TriangleMultiplicationOutgoing, TriangleMultiplicationIncoming, TriangleAttention]
++)
++def test_fp16_triangle_projections_track_fp32(cls, monkeypatch):
++    torch.manual_seed(1)
++    x = torch.randn(1, 64, 64, 128, device="mps") * 3
++    mask = torch.ones(1, 64, 64, device="mps")
++    mask[:, -5:] = 0
++    plain, flagged = _build(cls, False, monkeypatch), _build(cls, True, monkeypatch)
++    with torch.no_grad():
++        ref = _call(plain, x, mask).float()
++        # Without autocast the flag changes nothing.
++        torch.testing.assert_close(_call(flagged, x, mask), _call(plain, x, mask), rtol=0, atol=0)
++        with torch.autocast("mps", dtype=torch.bfloat16):
++            bf16 = _call(plain, x, mask).float()
++            mixed = _call(flagged, x, mask)
++    assert mixed.dtype == torch.float32
++    err = lambda y: ((y - ref).norm() / ref.norm()).item()  # noqa: E731
++    assert err(mixed) < err(bf16) / 4, (err(mixed), err(bf16))
++
++
++def test_bad_setting_rejected(monkeypatch):
++    monkeypatch.setenv(mps_precision.ENV_VAR, "fp8")
++    with pytest.raises(ValueError, match="fp16"):
++        TriangleMultiplicationOutgoing(16)
+-- 
+2.50.1 (Apple Git-155)
+

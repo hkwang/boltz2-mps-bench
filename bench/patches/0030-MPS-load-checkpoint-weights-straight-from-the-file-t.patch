@@ -1,0 +1,298 @@
+From 98862657187897af9b31703b2541f46b8ed752c5 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 06:04:01 -0800
+Subject: [PATCH 30/36] MPS: load checkpoint weights straight from the file to
+ the device
+
+fast_load.checkpoint_to_device: within load_from_checkpoint, unpickle only
+the checkpoint metadata (map_location="meta" records each storage's file
+offset), copy the state-dict bytes from an mmap of the file to the device in
+256 MiB chunks, give every tensor its own contiguous device storage, and
+load_state_dict(assign=True). No CPU copy of the 2 GB of weights, no
+per-tensor host-to-device copies. Falls back to the normal load for
+non-local files or unexpected layouts; BOLTZ_MPS_DIRECT_LOAD=0 disables it.
+
+(Own storages matter: the denoiser cache budgets retained storages, and
+views into one 2 GB buffer made it decline every entry.)
+
+Harness, s1 config: l0092 total 5.71 -> 5.11 s, pdl1 11.53 -> 10.54 s; peak
+RSS 4.6 -> 1.2 GiB; peak MPS memory unchanged; CIFs byte-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/main.py                |  21 +++++-
+ src/boltz/model/fast_load.py     | 111 +++++++++++++++++++++++++++++++
+ src/boltz/upstream/contract.json |   4 +-
+ tests/model/test_fast_load.py    |  45 +++++++++++++
+ 4 files changed, 178 insertions(+), 3 deletions(-)
+
+diff --git a/src/boltz/main.py b/src/boltz/main.py
+index 70da429..31b1902 100644
+--- a/src/boltz/main.py
++++ b/src/boltz/main.py
+@@ -1212,7 +1212,7 @@ def _init_draws_key(checkpoint: Path) -> str:
+     return f"{Path(checkpoint).resolve()}|{st.st_size}|{st.st_mtime_ns}|{__version__}|{torch.__version__}"
+ 
+ 
+-def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **kwargs):  # noqa: ANN001, ANN202, FBT001, FBT002
++def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, direct_device=None, **kwargs):  # noqa: ANN001, ANN202, FBT001, FBT002
+     """``model_cls.load_from_checkpoint`` with a strict load, optionally cached.
+ 
+     Building the model draws from the CPU RNGs (default layer initialization),
+@@ -1225,12 +1225,18 @@ def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **k
+     skipped during construction and replayed on a background thread; the
+     caller must call ``fast_load.finish_pending()`` before the global CPU RNG
+     is used again (the MPS strategy does so in ``model_to_device``).
++
++    With ``direct_device``, the weights are copied from the checkpoint file to
++    that device in one transfer (``fast_load.checkpoint_to_device``).
+     """
+     from boltz.model import fast_load
+     from boltz.model.layers.initialize import skip_trunc_normal_init
+ 
+     def load():  # noqa: ANN202
+         with skip_trunc_normal_init():  # strict load overwrites every weight
++            if direct_device is not None:
++                with fast_load.checkpoint_to_device(model_cls, direct_device):
++                    return model_cls.load_from_checkpoint(checkpoint, strict=True, **kwargs)
+             return model_cls.load_from_checkpoint(checkpoint, strict=True, **kwargs)
+ 
+     if _MODEL_CACHE is None:
+@@ -1277,6 +1283,17 @@ def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **k
+ 
+ 
+ @functools.cache
++def _direct_load_device(accelerator: str):  # noqa: ANN202
++    """MPS: load checkpoint weights straight to the device (BOLTZ_MPS_DIRECT_LOAD=0 disables)."""
++    if accelerator != "mps":
++        return None
++    if os.environ.get("BOLTZ_MPS_DIRECT_LOAD", "1").strip().lower() in ("0", "off", "false"):
++        return None
++    import torch
++
++    return torch.device("mps")
++
++
+ def _warm_boltz2_data() -> None:
+     """Import the Boltz-2 data module and compile numba's typed dict (background thread)."""
+     try:
+@@ -2072,6 +2089,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             predict_args=predict_args,
+             map_location=map_location,
+             defer_init_draws=accelerator == "mps",
++            direct_device=_direct_load_device(accelerator),
+             diffusion_process_args=asdict(diffusion_params),
+             ema=False,
+             use_kernels=not no_kernels,
+@@ -2191,6 +2209,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             predict_args=predict_affinity_args,
+             map_location=map_location,
+             defer_init_draws=accelerator == "mps",
++            direct_device=_direct_load_device(accelerator),
+             diffusion_process_args=asdict(diffusion_params),
+             ema=False,
+             pairformer_args=asdict(pairformer_args),
+diff --git a/src/boltz/model/fast_load.py b/src/boltz/model/fast_load.py
+index 5cc04f2..eedd2db 100644
+--- a/src/boltz/model/fast_load.py
++++ b/src/boltz/model/fast_load.py
+@@ -10,12 +10,21 @@ is bit-identical to the state a normal construction would leave.
+ 
+ ``bulk_to_device`` moves a module's parameters and buffers in a few large
+ copies instead of one host-to-device copy per tensor (5k tensors on MPS).
++
++``checkpoint_to_device`` makes Lightning's ``load_from_checkpoint`` unpickle
++only checkpoint metadata (``map_location="meta"`` records each storage's file
++offset), copy the state-dict byte span of the file to the device in one
++transfer, and assign device views as the module's weights (no CPU copy of
++the weights and no per-tensor host-to-device copies).
+ """
+ 
+ from __future__ import annotations
+ 
++import contextlib
++import mmap
+ import os
+ import threading
++import warnings
+ from typing import Optional
+ 
+ import torch
+@@ -227,3 +236,105 @@ def bulk_to_device(module: torch.nn.Module, device: torch.device, chunk_bytes: i
+         for name, b in m._buffers.items():
+             if b is not None and id(b) in moved:
+                 m._buffers[name] = moved[id(b)]
++
++
++def _state_dict_to_device(path: str, state_dict: dict, device: torch.device, chunk_bytes: int = 256 << 20) -> bool:
++    """Replace meta tensors of ``state_dict`` (loaded with map_location="meta") by device tensors.
++
++    Each tensor gets its own contiguous device storage (as a copying
++    ``load_state_dict`` + ``module.to`` would give); the bytes come straight
++    from the file in a few large host-to-device copies.
++    """
++    metas = [(k, v) for k, v in state_dict.items() if isinstance(v, torch.Tensor)]
++    if not metas or not all(v.is_meta and v.is_contiguous() for _, v in metas):
++        return False
++    size = os.path.getsize(path)
++    items = []
++    for k, v in metas:
++        st = v.untyped_storage()
++        off = st._checkpoint_offset + v.storage_offset() * v.element_size()
++        nbytes = v.numel() * v.element_size()
++        if st._checkpoint_offset % 64 or off + nbytes > size:
++            return False
++        items.append((off, nbytes, k, v))
++    items.sort(key=lambda x: x[0])
++    out = {}
++    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
++        buf = memoryview(mm)
++        try:
++            i = 0
++            while i < len(items):
++                start = items[i][0]
++                group = [items[i]]
++                end = start + items[i][1]
++                i += 1
++                while i < len(items) and max(end, items[i][0] + items[i][1]) - start <= chunk_bytes:
++                    group.append(items[i])
++                    end = max(end, items[i][0] + items[i][1])
++                    i += 1
++                with warnings.catch_warnings():
++                    warnings.simplefilter("ignore")  # read-only buffer; only read
++                    staging = torch.frombuffer(buf[start:end], dtype=torch.uint8).to(device)
++                dst, src = [], []
++                for off, nbytes, k, v in group:
++                    d = torch.empty(v.shape, dtype=v.dtype, device=device)
++                    dst.append(d)
++                    src.append(staging[off - start : off - start + nbytes].view(v.dtype).view(v.shape))
++                    out[k] = d
++                torch._foreach_copy_(dst, src)
++            del staging, src
++            if device.type == "mps":
++                torch.mps.synchronize()  # copies must finish before the mapping closes
++                torch.mps.empty_cache()  # return the staging chunks
++            elif device.type == "cuda":
++                torch.cuda.synchronize(device)
++        finally:
++            buf.release()
++    state_dict.update(out)
++    return True
++
++
++@contextlib.contextmanager
++def checkpoint_to_device(model_cls: type, device: torch.device):  # noqa: ANN201
++    """Within: ``model_cls.load_from_checkpoint(<local file>)`` puts the state dict on ``device``.
++
++    Values are the checkpoint's bytes, unchanged. Checkpoint tensors outside
++    the state dict stay on the meta device. Falls back to the normal load
++    when the file is not local or its layout is unexpected.
++    """
++    import pytorch_lightning.core.saving as saving
++
++    orig_load = saving.pl_load
++    had_lsd = "load_state_dict" in model_cls.__dict__
++    orig_lsd = model_cls.load_state_dict
++    direct = []
++
++    def pl_load(path, map_location=None, weights_only=None):  # noqa: ANN001, ANN202
++        if isinstance(path, (str, os.PathLike)) and not str(path).startswith("http") and os.path.isfile(path):
++            ck = torch.load(path, map_location="meta", weights_only=weights_only)
++            if isinstance(ck, dict) and isinstance(ck.get("state_dict"), dict):
++                if _state_dict_to_device(os.fspath(path), ck["state_dict"], device):
++                    direct.append(True)
++                    return ck
++        return orig_load(path, map_location=map_location, weights_only=weights_only)
++
++    def load_state_dict(self, state_dict, strict=True, assign=False):  # noqa: ANN001, ANN202, FBT002
++        if direct:
++            own = self.state_dict(keep_vars=True)
++            for k, v in state_dict.items():
++                cur = own.get(k)
++                if isinstance(v, torch.Tensor) and cur is not None and cur.dtype != v.dtype:
++                    state_dict[k] = v.to(cur.dtype)  # what a copying load would store
++            assign = True
++        return orig_lsd(self, state_dict, strict=strict, assign=assign)
++
++    saving.pl_load = pl_load
++    model_cls.load_state_dict = load_state_dict
++    try:
++        yield
++    finally:
++        saving.pl_load = orig_load
++        if had_lsd:
++            model_cls.load_state_dict = orig_lsd
++        else:
++            del model_cls.load_state_dict
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index d1d9124..569f890 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -238,9 +238,9 @@
+     "data/write/pdb.py": "bf7f59ca039609db870048eb6f6ab3e99112a4680fc3d9592cedf7ac17f0e8d2",
+     "data/write/utils.py": "d8fcef78ce2a67b01a76bbb5433a22d83862b7fb382d7973e1c797a46262e32d",
+     "data/write/writer.py": "33e9c462e8f943830f2bc9a0f01ba8c08a50124dff3ebfbfd9a4035638e027ec",
+-    "main.py": "13834d5940b439d4e77029314debd24e8da84ad336cfa935c66ebb9c483ee425",
++    "main.py": "37c22508445b566848d0440e8b48bc976528232dcb1968364829f42260d6b77a",
+     "model/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+-    "model/fast_load.py": "e43c9c373aaaee685e23f1e5450b15ffd67c243a3a0956b6cd58e34edca2b49d",
++    "model/fast_load.py": "31cec5eb71855089fd0206a9ca97faa22b57bcc06cac1e4520b6a1fa1f91ed72",
+     "model/layers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/attention.py": "db5e82121daacd1865999aa8ce6357596454f24a76c8f82f090cf87274bdd3d1",
+     "model/layers/attentionv2.py": "c7a8305197de7527bede06b9b78c366b3e3865455d4244c84051a594ac97ce13",
+diff --git a/tests/model/test_fast_load.py b/tests/model/test_fast_load.py
+index d41c75d..355e66e 100644
+--- a/tests/model/test_fast_load.py
++++ b/tests/model/test_fast_load.py
+@@ -156,3 +156,48 @@ def test_prestart_stale_record_is_discarded(tmp_path) -> None:  # noqa: ANN001
+     torch.random.set_rng_state(_Net_state)
+     _Net()
+     assert torch.equal(fast_load.advance_cpu_rng(_Net_state, count.draws), torch.random.get_rng_state())
++
++
++class _Ckpt(__import__("pytorch_lightning").LightningModule):
++    def __init__(self, width: int = 24) -> None:
++        super().__init__()
++        self.save_hyperparameters()
++        self.a = torch.nn.Linear(width, 40)
++        self.b = torch.nn.Sequential(torch.nn.LayerNorm(40), torch.nn.Linear(40, 7, bias=False))
++        self.register_buffer("scale", torch.arange(5.0))
++
++
++@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
++@pytest.mark.parametrize("chunk", [256 << 20, 1 << 10])
++def test_checkpoint_to_device_matches_normal_load(tmp_path, chunk, monkeypatch):
++    import pytorch_lightning as pl
++
++    torch.manual_seed(0)
++    src = _Ckpt(width=24)
++    with torch.no_grad():
++        for p in src.parameters():
++            p.normal_()
++    path = tmp_path / "m.ckpt"
++    torch.save(
++        {"state_dict": src.state_dict(), "pytorch-lightning_version": pl.__version__,
++         "hyper_parameters": dict(src.hparams)},
++        path,
++    )
++    ref = _Ckpt.load_from_checkpoint(path, strict=True).to("mps")
++    orig = fast_load._state_dict_to_device
++    monkeypatch.setattr(
++        fast_load, "_state_dict_to_device", lambda p, sd, d: orig(p, sd, d, chunk_bytes=chunk)
++    )
++    with fast_load.checkpoint_to_device(_Ckpt, torch.device("mps")):
++        got = _Ckpt.load_from_checkpoint(path, strict=True)
++    assert "load_state_dict" not in _Ckpt.__dict__  # patch removed
++    ref_sd, got_sd = ref.state_dict(), got.state_dict()
++    assert ref_sd.keys() == got_sd.keys()
++    ptrs = set()
++    for k, v in got_sd.items():
++        assert v.device.type == "mps", k
++        assert torch.equal(v.cpu(), ref_sd[k].cpu()), k
++        ptrs.add(v.untyped_storage().data_ptr())
++        assert v.untyped_storage().nbytes() == v.numel() * v.element_size()  # own storage
++    assert len(ptrs) == len(got_sd)
++    assert all(isinstance(p, torch.nn.Parameter) for p in got.parameters())
+-- 
+2.50.1 (Apple Git-155)
+

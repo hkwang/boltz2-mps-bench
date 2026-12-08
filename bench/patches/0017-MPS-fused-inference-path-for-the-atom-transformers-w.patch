@@ -1,0 +1,232 @@
+From 805fe2b4fe292b99585f32f2fd1496c27a0120b5 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 00:22:28 -0800
+Subject: [PATCH 17/36] MPS: fused inference path for the atom transformers
+ (with BOLTZ_FUSED_DENOISER)
+
+The windowed atom transformers ran ~25 small launches per layer. With the fused
+denoiser enabled, inference on MPS now projects q/k/v/g in one GEMM per atom
+(keys/values are then mapped into the windows with the exact one-hot to_keys
+map instead of projecting 4x as many window rows), runs SDPA with a per-run
+cached additive bias, and uses the fused AdaLN/residual/SwiGLU row kernels.
+Everything stays fp32: 2.63 -> 1.56 ms per atom transformer call, fp32-path
+predictions match to 2e-5 A.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../layers/fused_diffusion_transformer.py     | 107 ++++++++++++++++++
+ src/boltz/model/modules/transformersv2.py     |   9 ++
+ src/boltz/upstream/contract.json              |   4 +-
+ .../modules/test_fused_atom_transformer.py    |  43 +++++++
+ 4 files changed, 161 insertions(+), 2 deletions(-)
+ create mode 100644 tests/model/modules/test_fused_atom_transformer.py
+
+diff --git a/src/boltz/model/layers/fused_diffusion_transformer.py b/src/boltz/model/layers/fused_diffusion_transformer.py
+index 37561cd..32f20f8 100644
+--- a/src/boltz/model/layers/fused_diffusion_transformer.py
++++ b/src/boltz/model/layers/fused_diffusion_transformer.py
+@@ -305,3 +305,110 @@ def fused_for(transformer, matmul_dtype: torch.dtype) -> FusedTokenTransformer:
+             fused.enable_compile()
+         per[matmul_dtype] = fused
+     return per[matmul_dtype]
++
++
++# ---------------------------------------------------------------------------------------------
++# Atom transformer (windowed attention) for inference on MPS: fewer, larger launches.
++# ---------------------------------------------------------------------------------------------
++_atom_cache: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
++
++
++def atom_fused_ok(a: Tensor, conditioning_cache, multiplicity: int) -> bool:  # noqa: ANN001
++    """Fused atom-transformer path: MPS inference, opt-in together with the fused denoiser."""
++    return (
++        a.is_mps
++        and a.dtype == torch.float32
++        and multiplicity == 1
++        and not torch.is_grad_enabled()
++        and not torch.is_autocast_enabled("mps")
++        and requested_dtype(a.device) is not None
++    )
++
++
++def _atom_weights(dt) -> dict:  # noqa: ANN001
++    """Concatenated fp32 weights of every layer, built once per transformer."""
++    hit = _atom_cache.get(dt)
++    if hit is not None:
++        return hit
++    qkvg, bqkvg, wo, wh, wout = [], [], [], [], []
++    with torch.no_grad():
++        for layer in dt.layers:
++            a = layer.pair_bias_attn
++            qkvg.append(torch.cat([a.proj_q.weight, a.proj_k.weight, a.proj_v.weight, a.proj_g.weight]).contiguous())
++            z = torch.zeros_like(a.proj_q.bias)
++            bqkvg.append(torch.cat([a.proj_q.bias, z, z, z]).contiguous())
++            wo.append(a.proj_o.weight)
++            tr = layer.transition
++            wh.append(torch.cat([tr.swish_gate[0].weight, tr.a_to_b.weight]).contiguous())
++            wout.append(tr.b_to_a.weight)
++    hit = {"qkvg": qkvg, "bqkvg": bqkvg, "wo": wo, "wh": wh, "wout": wout, "bias_key": None, "bias": None}
++    _atom_cache[dt] = hit
++    return hit
++
++
++def atom_transformer_forward(atom_tr, q: Tensor, c: Tensor, bias: Tensor, mask: Tensor, to_keys, cache) -> Tensor:  # noqa: ANN001
++    """AtomTransformer.forward for inference (multiplicity 1, conditioning cache), fp32 throughout.
++
++    Same math as the layer-by-layer path: keys/values are projected per atom and then mapped into the
++    key windows (to_keys is an exact one-hot map), all four projections run as one GEMM, the
++    windowed attention runs as one SDPA call per layer, and AdaLN/residual/SwiGLU use the fused row kernels.
++    """
++    from boltz.model.layers.mps_rowwise import ln_mod, resid_ln_mod, swiglu
++
++    W, Hk = atom_tr.attn_window_queries, atom_tr.attn_window_keys
++    dt = atom_tr.diffusion_transformer
++    layers = dt.layers
++    L = len(layers)
++    B, N, D = q.shape
++    NW = N // W
++    heads = layers[0].pair_bias_attn.num_heads
++    hd = D // heads
++    w = _atom_weights(dt)
++
++    # timestep-invariant per call: additive attention bias (pair bias + key mask) for every layer
++    # Keyed on the conditioning tensor the bias views come from: it lives for one sampling run, and the atom
++    # mask belongs to the same prediction (a fresh repeat of it is passed every step, so it cannot be the key).
++    root = bias._base if bias._base is not None else bias
++    key = w["bias_key"]
++    if key is None or key() is not root:
++        kmask = to_keys(mask.float().view(B, N, 1)).view(B * NW, Hk)
++        neg = (1 - kmask)[:, None, None, :] * -layers[0].pair_bias_attn.inf  # [B*NW, 1, 1, Hk]
++        pb = bias.view(B * NW, W, Hk, L, heads).permute(3, 0, 4, 1, 2)  # [L, B*NW, heads, W, Hk]
++        w["bias"] = (pb + neg[None]).contiguous()
++        w["bias_key"] = weakref.ref(root)
++    attn_bias = w["bias"]
++
++    cw = c.view(B * NW, W, -1)
++    a = q.view(B * NW, W, D).contiguous().clone()
++    eps = layers[0].adaln.a_norm.eps
++    def modulation(adaln):  # noqa: ANN001, ANN202
++        if cache is not None:
++            return cache.modulation(adaln, cw)
++        n = adaln.s_norm(cw)
++        return torch.sigmoid(adaln.s_scale(n)), adaln.s_bias(n)
++
++    def gate_of(proj):  # noqa: ANN001, ANN202
++        return cache.gate(proj, cw) if cache is not None else proj(cw)
++
++    mods = [modulation(layer.adaln) for layer in layers]  # (scale, shift)
++    tmods = [modulation(layer.transition.adaln) for layer in layers]
++    x = ln_mod(a, mods[0][1], mods[0][0], eps, torch.float32)
++    for i, layer in enumerate(layers):
++        qkvg = F.linear(x, w["qkvg"][i], w["bqkvg"][i])  # [B*NW, W, 4D]
++        # window gather of the per-atom k/v (to_keys is an exact one-hot map; as a matmul it beats gather on MPS)
++        kv = to_keys(qkvg[..., D:3 * D].reshape(B, N, 2 * D)).view(B * NW, Hk, 2, heads, hd)
++        qh = qkvg[..., :D].view(B * NW, W, heads, hd).transpose(1, 2)
++        o = F.scaled_dot_product_attention(
++            qh, kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2), attn_mask=attn_bias[i], scale=hd**-0.5
++        )
++        o = o.transpose(1, 2).reshape(B * NW, W, D)
++        y = F.linear(torch.sigmoid(qkvg[..., 3 * D:]) * o, w["wo"][i])
++        gate = gate_of(layer.output_projection)
++        x = resid_ln_mod(a, gate, y, tmods[i][1], tmods[i][0], eps)
++        y = F.linear(swiglu(F.linear(x, w["wh"][i])), w["wout"][i])
++        gate = gate_of(layer.transition.output_projection)
++        if i + 1 < L:
++            x = resid_ln_mod(a, gate, y, mods[i + 1][1], mods[i + 1][0], eps)
++        else:
++            a = torch.addcmul(a, gate, y)
++    return a.view(B, N, D)
+diff --git a/src/boltz/model/modules/transformersv2.py b/src/boltz/model/modules/transformersv2.py
+index 24b921a..e0e0caf 100644
+--- a/src/boltz/model/modules/transformersv2.py
++++ b/src/boltz/model/modules/transformersv2.py
+@@ -271,6 +271,15 @@ class AtomTransformer(Module):
+         B, N, D = q.shape
+         NW = N // W
+ 
++        if (
++            isinstance(self.diffusion_transformer.layers[0].post_lnorm, nn.Identity)
++            and to_keys is not None
++            and fused_diffusion_transformer.atom_fused_ok(q, conditioning_cache, multiplicity)
++        ):
++            c = c.view(B * NW, W, -1)
++            bias = bias.view(B * NW, W, H, -1)
++            return fused_diffusion_transformer.atom_transformer_forward(self, q, c, bias, mask, to_keys, conditioning_cache)
++
+         # reshape tokens
+         q = q.view((B * NW, W, -1))
+         c = c.view((B * NW, W, -1))
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index df2bf92..8ae96f8 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -247,7 +247,7 @@
+     "model/layers/denoiser_inference.py": "629f51038c8b2518b074f4efa8dfff13319d25f09d671975610fd0bab8e1b95d",
+     "model/layers/dropout.py": "cb22161a9683a8d9d16866f4fd3d1ece2cce663e2e4ed738bcd3bd23f47a77b6",
+     "model/layers/flashpairformer.py": "7f10dcf12df9e63e043b8e2d38803666ec7519489c1161bb12544da7e388cc3e",
+-    "model/layers/fused_diffusion_transformer.py": "82a5e8feee1f6a0022047fc85f1530b2c10fa4d6d73d6ff0e8bef0c04563e237",
++    "model/layers/fused_diffusion_transformer.py": "599ec8a842f1d30d4ffe35d6ac68acba07bf4b273339a9c9e620dbcb651cb380",
+     "model/layers/initialize.py": "803748c97af60dbb0e19282a2508ba0205a4a9dcb3764e12357a933f0f36d964",
+     "model/layers/mps_gemm.py": "14f5741bc65b89874ee4a9f158f4b843916db5737f6a47af2b2a1be9d38850f4",
+     "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+@@ -289,7 +289,7 @@
+     "model/modules/encoders.py": "cd7410792cd48dfdf28294bf7ab017584a7193cfbad94f0259c0bf5d357db276",
+     "model/modules/encodersv2.py": "371f12011ac0ad1597feff40ef3edef6fbf5c27942fd427c38f64862e15f2e98",
+     "model/modules/transformers.py": "3043a223826cf598866ed35511b59c9ea2437e33d87f64cb77c9eaa065966251",
+-    "model/modules/transformersv2.py": "ca43adc9cba1a20c736b75a68df0cf07af21a382ee353db14997170f2484424d",
++    "model/modules/transformersv2.py": "cb9a407b13b38be30c3373f37dc96e85ffc37ae77aa8be291db7c50106642b6e",
+     "model/modules/trunk.py": "14a21422cb4b9abc7324c5528bea9b5f7d609c63c14fcccf899dfa80d6d2df93",
+     "model/modules/trunkv2.py": "b1b2b0ad027d2bdd2566a2f52d0d3419d24199b1519bdf62861fbcf90dcc630d",
+     "model/modules/utils.py": "9752c1ad82549c9cf2638c484f576ce411436130cd1d43265362be38b46bf0f8",
+diff --git a/tests/model/modules/test_fused_atom_transformer.py b/tests/model/modules/test_fused_atom_transformer.py
+new file mode 100644
+index 0000000..6cfba0b7
+--- /dev/null
++++ b/tests/model/modules/test_fused_atom_transformer.py
+@@ -0,0 +1,43 @@
++"""Fused MPS inference path of AtomTransformer (enabled with BOLTZ_FUSED_DENOISER) matches the layer loop."""
++
++from functools import partial
++
++import pytest
++import torch
++
++from boltz.model.layers import fused_diffusion_transformer as fdt
++from boltz.model.modules.encodersv2 import get_indexing_matrix, single_to_keys
++from boltz.model.modules.transformersv2 import AtomTransformer
++
++pytestmark = [
++    pytest.mark.mps,
++    pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
++]
++
++
++@pytest.mark.parametrize("n_atoms", [128, 320])
++def test_fused_atom_transformer_matches_layers(n_atoms, monkeypatch):
++    torch.manual_seed(0)
++    W, H, D, heads, depth = 32, 128, 128, 4, 3
++    m = AtomTransformer(attn_window_queries=W, attn_window_keys=H, dim=D, dim_single_cond=D, depth=depth, heads=heads)
++    with torch.no_grad():
++        for p in m.parameters():
++            p.normal_(0, 0.05)
++    m = m.to("mps").eval()
++    K = n_atoms // W
++    idx = get_indexing_matrix(K, W, H, "mps")
++    to_keys = partial(single_to_keys, indexing_matrix=idx, W=W, H=H)
++    q = torch.randn(1, n_atoms, D, device="mps")
++    c = torch.randn(1, n_atoms, D, device="mps")
++    bias = torch.randn(1, K, W, H, depth * heads, device="mps")
++    mask = (torch.rand(1, n_atoms, device="mps") > 0.2).float()
++    with torch.no_grad():
++        monkeypatch.delenv(fdt.ENV_VAR, raising=False)
++        ref = m(q=q, c=c, bias=bias, to_keys=to_keys, mask=mask)
++        monkeypatch.setenv(fdt.ENV_VAR, "fp32")
++        assert fdt.atom_fused_ok(q, None, 1)
++        out = m(q=q, c=c, bias=bias, to_keys=to_keys, mask=mask)
++        out2 = m(q=q, c=c, bias=bias, to_keys=to_keys, mask=mask)  # cached attention bias
++    scale = ref.abs().max()
++    assert ((out - ref).abs().max() / scale).item() < 1e-5
++    assert torch.equal(out, out2)
+-- 
+2.50.1 (Apple Git-155)
+

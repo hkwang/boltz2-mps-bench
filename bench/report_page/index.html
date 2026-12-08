@@ -1,0 +1,195 @@
+<meta name="dash-one-writer">
+<meta name="dash-form" content="freeform">
+<style>
+.r-page { max-width: 1120px; margin: 0 auto; color: var(--color-fg); font-family: var(--font-anthropic-sans); }
+.r-title { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin: 0 0 var(--cds-gap-sm); line-height: 1.2; }
+.r-lede { font-size: var(--cds-font-size-heading); line-height: 1.45; margin: 0 0 var(--cds-gap-md); max-width: 62em; }
+.r-sub { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); margin: 0 0 var(--cds-gap-lg); line-height: 1.5; }
+.r-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: var(--cds-gap-md); margin-bottom: var(--cds-gap-xl); }
+.r-card { background: var(--color-panel); border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-lg); min-width: 0; }
+.r-kpi-label { font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); margin: 0 0 var(--cds-gap-xs); }
+.r-kpi-value { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin: 0; white-space: nowrap; }
+.r-kpi-note { font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); margin: var(--cds-gap-xs) 0 0; line-height: 1.45; }
+.r-section { margin: 0 0 var(--cds-gap-xl); }
+.r-h2 { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: var(--cds-gap-xl) 0 var(--cds-gap-xs); }
+.r-h3 { font-size: var(--cds-font-size-body); font-weight: var(--cds-font-weight-medium); margin: 0 0 var(--cds-gap-xs); }
+.r-explain { color: var(--color-fg-muted); font-size: var(--cds-font-size-body); line-height: 1.5; margin: 0 0 var(--cds-gap-md); max-width: 62em; }
+.r-howto { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); line-height: 1.5; margin: var(--cds-gap-sm) 0 0; }
+.r-row { display: flex; flex-wrap: wrap; gap: var(--cds-gap-sm) var(--cds-gap-lg); align-items: center; margin: 0 0 var(--cds-gap-sm); }
+.r-seg { display: inline-flex; border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); overflow: hidden; }
+.r-seg button { font: inherit; font-size: var(--cds-font-size-caption); padding: 4px 12px; border: 0; background: transparent; color: var(--color-fg-muted); cursor: pointer; }
+.r-seg button[aria-pressed="true"] { background: var(--color-bg); color: var(--color-fg); font-weight: var(--cds-font-weight-medium); }
+.r-legend { display: flex; flex-wrap: wrap; gap: var(--cds-gap-xs) var(--cds-gap-md); font-size: var(--cds-font-size-caption); color: var(--cds-text-secondary); margin: 0; padding: 0; list-style: none; }
+.r-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.r-sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; flex: none; }
+.r-sw-line { width: 16px; height: 2px; border-radius: 1px; display: inline-block; flex: none; }
+.r-sw-hollow { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--cds-chart-muted); display: inline-block; flex: none; }
+.r-sw-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
+.r-sw-x { width: 12px; height: 12px; border-radius: 3px; display: inline-block; flex: none; border: 2px solid var(--cds-chart-status-critical); box-sizing: border-box; }
+.r-chart { position: relative; width: 100%; min-height: 220px; }
+.r-chart svg { display: block; overflow: visible; }
+.r-chart text { font-family: var(--font-anthropic-sans); }
+.r-chart .tick text, .r-axis-label { fill: var(--cds-text-secondary); font-size: var(--cds-font-size-caption); }
+.r-chart .domain { stroke: var(--cds-chart-axis); }
+.r-chart .tick line { stroke: var(--cds-chart-grid); }
+.r-ink { fill: var(--color-fg); font-size: var(--cds-font-size-caption); }
+.r-muted { fill: var(--cds-text-secondary); font-size: var(--cds-font-size-caption); }
+.r-tip { position: absolute; pointer-events: none; background: var(--cds-surface-popover); border: 1px solid var(--cds-border); box-shadow: var(--cds-shadow-popover); border-radius: var(--cds-radius); padding: 8px 10px; font-size: var(--cds-font-size-caption); line-height: 1.45; max-width: 300px; z-index: 5; color: var(--color-fg); }
+.r-tip b { font-weight: var(--cds-font-weight-medium); }
+.r-tip .r-tip-sub { color: var(--cds-text-secondary); }
+.r-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: var(--cds-gap-lg); }
+.r-fail { color: var(--color-bad); font-size: var(--cds-font-size-caption); }
+.r-tablewrap { overflow-x: auto; border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); }
+.r-table { border-collapse: collapse; width: 100%; min-width: 980px; font-size: var(--cds-font-size-caption); line-height: 1.45; }
+.r-table th { text-align: left; font-weight: var(--cds-font-weight-medium); color: var(--cds-text-secondary); padding: 8px 10px; border-bottom: 1px solid var(--color-border-line); position: sticky; top: 0; background: var(--color-panel); }
+.r-table td { padding: 8px 10px; border-bottom: 1px solid var(--color-border-line); vertical-align: top; }
+.r-table tr:last-child td { border-bottom: 0; }
+.r-table code, .r-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.95em; }
+.r-badge { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-weight: var(--cds-font-weight-medium); }
+.r-badge-ok { color: var(--color-ok); }
+.r-badge-warn { color: var(--color-warn); }
+.r-badge-bad { color: var(--color-bad); }
+.r-badge-muted { color: var(--color-fg-muted); }
+.r-num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.r-details { border-top: 1px solid var(--color-border-line); padding-top: var(--cds-gap-md); margin-top: var(--cds-gap-xl); }
+.r-details summary { cursor: pointer; font-weight: var(--cds-font-weight-medium); }
+.r-details ul { line-height: 1.55; padding-left: 1.2em; max-width: 62em; }
+.r-details li { margin: 0 0 var(--cds-gap-xs); }
+.r-minitable { border-collapse: collapse; font-size: var(--cds-font-size-caption); margin-top: var(--cds-gap-sm); }
+.r-minitable th, .r-minitable td { padding: 4px 12px 4px 0; text-align: left; border-bottom: 1px solid var(--color-border-line); }
+@media print { .r-seg { display: none; } }
+</style>
+
+<div class="r-page" data-read lang="en">
+  <h1 class="r-title" id="top">Boltz-2 on an Apple M5 Pro: what each change bought, and what it cost in accuracy</h1>
+  <p class="r-lede" id="takeaway">The fastest validated configuration folds l0092 in <b data-draw="t-l" data-source="waterfall" data-field="after_s" data-where="step=12&amp;target=l0092_gal">—</b> s and pdl1 in <b data-draw="t-p" data-source="waterfall" data-field="after_s" data-where="step=12&amp;target=pdl1_hbr35dm">—</b> s from a cold start, <b data-draw="t-px" data-source="headline" data-field="speedup" data-where="target=pdl1_hbr35dm">—</b>× faster than stock on pdl1. Every validated configuration put each of the 20 l0092 seeds in the same fold mode as fp32.</p>
+  <p class="r-sub">Branch <span class="r-code">mps-perf</span> of boltz-community against stock 2d3f8ac (v2.15.2). Fixed settings in every run: seed-matched, 3 recycling steps, 200 sampling steps, 1 diffusion sample, no MSA server, <span class="r-code">BOLTZ2_OPT</span> unset. Timings are the real <span class="r-code">boltz predict</span> console command on a 65 W charger in high-power mode unless marked.</p>
+
+  <div class="r-kpis" id="kpis">
+    <div class="r-card" id="kpi-l0092">
+      <p class="r-kpi-label">l0092_gal, cold, fastest config (s1l)</p>
+      <p class="r-kpi-value"><span data-draw="k-l" data-source="waterfall" data-field="after_s" data-where="step=12&amp;target=l0092_gal">—</span> s</p>
+      <p class="r-kpi-note">Range of 3 runs <span data-draw="k-l-lo" data-source="waterfall" data-field="after_min_s" data-where="step=12&amp;target=l0092_gal">—</span>–<span data-draw="k-l-hi" data-source="waterfall" data-field="after_max_s" data-where="step=12&amp;target=l0092_gal">—</span> s. Stock: <span data-draw="k-l-s" data-source="waterfall" data-field="after_s" data-where="step=stock&amp;target=l0092_gal">—</span> s, so <span data-draw="k-l-x" data-source="headline" data-field="speedup" data-where="target=l0092_gal">—</span>× faster.</p>
+    </div>
+    <div class="r-card" id="kpi-pdl1">
+      <p class="r-kpi-label">pdl1_hbr35dm, cold, fastest config (s1l)</p>
+      <p class="r-kpi-value"><span data-draw="k-p" data-source="waterfall" data-field="after_s" data-where="step=12&amp;target=pdl1_hbr35dm">—</span> s</p>
+      <p class="r-kpi-note">Range of 3 runs <span data-draw="k-p-lo" data-source="waterfall" data-field="after_min_s" data-where="step=12&amp;target=pdl1_hbr35dm">—</span>–<span data-draw="k-p-hi" data-source="waterfall" data-field="after_max_s" data-where="step=12&amp;target=pdl1_hbr35dm">—</span> s. Stock: <span data-draw="k-p-s" data-source="waterfall" data-field="after_s" data-where="step=stock&amp;target=pdl1_hbr35dm">—</span> s, so <span data-draw="k-p-x" data-source="headline" data-field="speedup" data-where="target=pdl1_hbr35dm">—</span>× faster.</p>
+    </div>
+    <div class="r-card" id="kpi-fp32">
+      <p class="r-kpi-label">pdl1, cold, fp32-accurate (s32j)</p>
+      <p class="r-kpi-value"><span data-draw="k-32" data-source="milestones" data-field="median_s" data-where="config_tag=s32j&amp;target=pdl1_hbr35dm">—</span> s</p>
+      <p class="r-kpi-note">Every kernel's error at or below the MPS fp32 path. The A100 reference is about 60 s.</p>
+    </div>
+    <div class="r-card" id="kpi-warm">
+      <p class="r-kpi-label">pdl1, warm server (s1l)</p>
+      <p class="r-kpi-value"><span data-draw="k-w" data-source="warm" data-field="median_s" data-where="target=pdl1_hbr35dm">—</span> s</p>
+      <p class="r-kpi-note">Model resident in <span class="r-code">boltz serve</span>; l0092 takes <span data-draw="k-wl" data-source="warm" data-field="median_s" data-where="target=l0092_gal">—</span> s.</p>
+    </div>
+  </div>
+
+  <section class="r-section" id="speed">
+    <h2 class="r-h2">1 · Speed: where the 56 seconds went</h2>
+    <p class="r-explain">Each bar is one step along the fastest configuration's history, measured end to end. A bar spans from the wall time before the step to the wall time after it; the thin whisker at its left end is the spread of three runs. Steps that switch to a reduced-precision mode are kept apart from steps that leave the numbers fp32-exact.</p>
+    <div class="r-row">
+      <div class="r-seg" role="group" aria-label="Target" id="wf-target">
+        <button type="button" data-t="pdl1_hbr35dm" aria-pressed="true">pdl1 (257 residues + ligand)</button>
+        <button type="button" data-t="l0092_gal" aria-pressed="false">l0092 (123 residues + galactose)</button>
+      </div>
+      <ul class="r-legend" aria-label="Step kind">
+        <li><span class="r-sw" style="background: var(--r-c0)"></span>Byte-identical or fp32-accurate</li>
+        <li><span class="r-sw" style="background: var(--r-c1)"></span>Validated, not byte-identical</li>
+        <li><span class="r-sw" style="background: var(--r-c2)"></span>Switches to a labelled reduced-precision mode</li>
+      </ul>
+    </div>
+    <div class="r-chart" id="wf-chart" data-draw="waterfall" data-source="waterfall" style="min-height: 460px"></div>
+    <p class="r-howto">Point at a bar for the commits, the configuration and the before/after times. Reference lines: the A100 at about 60 s, the 20 s goal and the 5 s stretch goal.</p>
+
+    <h3 class="r-h3" style="margin-top: var(--cds-gap-xl)" id="timeline-h">Every configuration, at every milestone that was timed</h3>
+    <p class="r-explain">Cold wall time on a log scale, so equal vertical distances are equal speed-up ratios. Points are medians of three runs; vertical bars show the min–max of those runs where they were recorded. Configurations differ only in environment variables.</p>
+    <ul class="r-legend" aria-label="Configuration">
+      <li><span class="r-sw-line" style="background: var(--cds-chart-muted)"></span>fp32 default, no env</li>
+      <li><span class="r-sw-line" style="background: var(--r-c0)"></span>fp32-accurate (s32)</li>
+      <li><span class="r-sw-line" style="background: var(--r-c3)"></span>fp16 denoiser GEMMs (s16)</li>
+      <li><span class="r-sw-line" style="background: var(--r-c2)"></span>fp16 GEMM operands (s1)</li>
+    </ul>
+    <div class="r-grid2" style="margin-top: var(--cds-gap-sm)">
+      <div><p class="r-h3">pdl1_hbr35dm</p><div class="r-chart" id="tl-pdl1" data-draw="timeline" data-target="pdl1_hbr35dm" data-source="milestones" style="min-height: 320px"></div></div>
+      <div><p class="r-h3">l0092_gal</p><div class="r-chart" id="tl-l0092" data-draw="timeline" data-target="l0092_gal" data-source="milestones" style="min-height: 320px"></div></div>
+    </div>
+
+    <h3 class="r-h3" style="margin-top: var(--cds-gap-xl)" id="ab-h">Latest commits, isolated by A/B runs</h3>
+    <p class="r-explain">For the newest kernels each change was switched off and on by an environment variable in alternating runs of the same process image, timing only the GPU-synchronised prediction step. Each dot is one off/on pair; the bar marks the median change. Left of zero is faster.</p>
+    <div class="r-grid2">
+      <div><p class="r-h3">pdl1_hbr35dm</p><div class="r-chart" id="ab-pdl1" data-draw="ab" data-target="pdl1_hbr35dm" data-source="ab" style="min-height: 240px"></div></div>
+      <div><p class="r-h3">l0092_gal</p><div class="r-chart" id="ab-l0092" data-draw="ab" data-target="l0092_gal" data-source="ab" style="min-height: 240px"></div></div>
+    </div>
+  </section>
+
+  <section class="r-section" id="accuracy">
+    <h2 class="r-h2">2 · Accuracy: did any speed-up change the answer?</h2>
+    <p class="r-explain">Three tests at three scales. l0092 folds into one of two modes even in fp32, so a change in numerics can flip a seed into the other fold; the strictest test is whether every seed lands where fp32 put it. The crystal set measures drift in the final structure. Kernel error measures each kernel against a high-precision reference. Two rejected bf16 configurations are shown as controls: they are what failure looks like.</p>
+
+    <h3 class="r-h3" id="seeds-h">l0092, seeds 0–19: same fold mode as fp32?</h3>
+    <ul class="r-legend" aria-label="Fold mode" style="margin-bottom: var(--cds-gap-sm)">
+      <li><span class="r-sw" style="background: var(--r-c0)"></span>Mode A (close to the A100 fold, Cα RMSD under 3 Å)</li>
+      <li><span class="r-sw" style="background: var(--cds-chart-muted)"></span>Mode B (alternative fold)</li>
+      <li><span class="r-sw-x"></span>Different mode from fp32 on that seed</li>
+    </ul>
+    <div class="r-chart" id="seed-grid" data-draw="seeds" data-source="seeds seed_match" style="min-height: 560px"></div>
+    <p class="r-howto">Rows are configurations in commit order; the first row is stock fp32. Agreement is judged against the fp32 default path on the same seed. Point at a cell for its Cα RMSD to the A100 fold and the fp32 value on the same seed.</p>
+
+    <h3 class="r-h3" style="margin-top: var(--cds-gap-xl)" id="crystal-h">Crystal set: how far each configuration moves the structure, compared with fp32 on the same seed</h3>
+    <p class="r-explain">Five PDB complexes × seeds 0–2. Each dot is one run's |ΔCα RMSD| to the crystal structure relative to fp32 (log scale). The shaded band is how much fp32 itself varies from seed to seed on these targets, the natural scale of a meaningful change.</p>
+    <ul class="r-legend" aria-label="Crystal legend" style="margin-bottom: var(--cds-gap-sm)">
+      <li><span class="r-sw-dot" style="background: var(--r-c0)"></span>One run of a reported configuration</li>
+      <li><span class="r-sw-dot" style="background: var(--cds-chart-muted)"></span>One run of a rejected or experimental configuration</li>
+      <li><span class="r-sw" style="background: var(--cds-chart-reference); opacity: 0.35"></span>fp32 seed-to-seed spread</li>
+    </ul>
+    <div class="r-chart" id="crystal-chart" data-draw="crystal" data-source="crystal spread" style="min-height: 520px"></div>
+
+    <h3 class="r-h3" style="margin-top: var(--cds-gap-xl)" id="kernel-h">Kernel error before and after each kernel change</h3>
+    <p class="r-explain">Maximum relative error against the reference named in each row. Hollow: the kernel it replaced. Filled: the new kernel. Whiskers span the measured shapes. Two tiers are visible: fp32-accurate kernels sit near 10⁻⁶, kernels in the labelled fp16 modes near 10⁻³, and no change moved a kernel up a tier.</p>
+    <ul class="r-legend" aria-label="Kernel legend" style="margin-bottom: var(--cds-gap-sm)">
+      <li><span class="r-sw-hollow"></span>Before</li>
+      <li><span class="r-sw-dot" style="background: var(--r-c0)"></span>After</li>
+    </ul>
+    <div class="r-chart" id="kernel-chart" data-draw="kernels" data-source="kernels" style="min-height: 300px"></div>
+  </section>
+
+  <section class="r-section" id="ledger">
+    <h2 class="r-h2">3 · What each commit did</h2>
+    <p class="r-explain">Every commit on the branch, in order: the kernel or system change, why it is faster on this GPU, how its accuracy was established, and what it measured. Accuracy classes: <b>byte-identical</b> output files unchanged; <b>fp32-accurate</b> kernel error at or below MPS fp32; <b>validated</b> not byte-identical but passes all three tests above; <b>labelled reduced precision</b> an opt-in mode reported separately.</p>
+    <div class="r-tablewrap">
+      <table class="r-table" data-source="commits" data-row-key="order" aria-label="Commit ledger">
+        <thead><tr>
+          <th data-field="order">#</th><th data-field="commits">Commits</th><th data-field="area">Area</th><th data-field="change">What changed</th>
+          <th data-field="why_faster">Why it is faster</th><th data-field="accuracy">Accuracy</th><th data-field="accuracy_evidence">Evidence</th><th data-field="measured_effect">Measured effect</th>
+        </tr></thead>
+        <tbody data-draw="ledger"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <details class="r-details" id="method">
+    <summary>How the numbers were measured, and how much to trust them</summary>
+    <ul>
+      <li><b>Cold timings</b> are the console command <span class="r-code">boltz predict</span> timed with <span class="r-code">/usr/bin/time</span>, one fresh process per fold, three runs. Ranges are min–max of three runs, not confidence intervals: with n = 3 they bound the run-to-run noise seen, which was 0.5–2% of the median for most configurations.</li>
+      <li><b>Power and thermals</b> were held fixed (65 W charger, battery 86–100% and charging, high-power mode) and recorded with every run. Older milestones were timed on earlier days under the same nominal state; the stock baseline was re-timed on the final day and is about 10% faster than the first stock measurement, which had no recorded power state and is not used.</li>
+      <li><b>Drift between days</b> is real: the fp32-accurate s32 configuration timed about 0.5 s slower on pdl1 late in the last day than earlier, although interleaved A/B runs on the same day show the commits in between made it faster, not slower. Compare bars within a chart, not across days, at that resolution.</li>
+      <li><b>A/B runs</b> alternate off/on in one session through an environment switch, so slow drift cancels within each pair. They time the GPU-synchronised prediction step, which excludes start-up.</li>
+      <li><b>Waterfall steps</b> that group several commits were timed only at the end of the group. Steps 2 and 3 have no recorded run ranges.</li>
+      <li><b>Accuracy</b>: l0092 is bimodal even in fp32 (9 of 20 seeds land near the A100 fold), so the test is per-seed agreement with fp32, not the share of good folds. Crystal deltas use the same seed as fp32 so seed noise cancels. 5M13 is scored per chain because the global superposition scores about 24 Å for every configuration including fp32.</li>
+      <li><b>Not yet committed</b>: the exact-fp32 tensor-op triangle attention (rows marked "uncommitted"); its s16 crystal-set validation was paused with 6 of 15 runs done.</li>
+    </ul>
+    <p class="r-h3" style="margin-top: var(--cds-gap-md)">Warm server, all seven targets (s1l, wall seconds per request, median of 3)</p>
+    <table class="r-minitable" data-source="warm" data-row-key="target" aria-label="Warm server timings">
+      <thead><tr><th data-field="target">Target</th><th data-field="median_s">Median</th><th data-field="min_s">Min</th><th data-field="max_s">Max</th></tr></thead>
+      <tbody data-draw="warmtable"></tbody>
+    </table>
+  </details>
+</div>
+
+<script src="core.js"></script>
+<script src="speed.js"></script>
+<script src="accuracy.js"></script>

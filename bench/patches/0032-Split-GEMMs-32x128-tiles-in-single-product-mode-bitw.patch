@@ -1,0 +1,132 @@
+From 40687e52e58e1e714055c7a7317cf94fc293b4f1 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 06:24:10 -0800
+Subject: [PATCH 32/36] Split GEMMs: 32x128 tiles in single-product mode
+ (bitwise identical, 10-30% faster)
+
+bench/kernels/split/sweep_split_tiles.py: at the pair-stack shapes (N=124, 274)
+every tile/simdgroup config gives bitwise identical results with
+BOLTZ_MPS_SPLIT_TERMS=1, and 32x128 (4 simdgroups) is at or near the best for
+all five kernels (N=274: swiglu 1.11 -> 0.76 ms, gate_in_cm 0.61 -> 0.43,
+gemm_h 0.63 -> 0.46, gate_out 0.41 -> 0.37). The 3-product mode keeps 64x64
+since other tiles change some fp32 results in the last bit.
+s1 config: pdl1 predict 7.33 -> 6.97 s, l0092 2.55 -> 2.45 s; CIF and
+confidence byte-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/model/layers/mps_split_gemm.py | 31 ++++++++++++++++++------
+ src/boltz/upstream/contract.json         |  2 +-
+ 2 files changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/src/boltz/model/layers/mps_split_gemm.py b/src/boltz/model/layers/mps_split_gemm.py
+index 001224c..5b870ae 100644
+--- a/src/boltz/model/layers/mps_split_gemm.py
++++ b/src/boltz/model/layers/mps_split_gemm.py
+@@ -209,6 +209,7 @@ kernel void gemm_split_h(device half* Xh [[buffer(0)]], device half* Xl [[buffer
+     y.store(mat(Y, N, M).slice(n0, m0));
+ }
+ template [[host_name("gemm_split_h_64_64")]] kernel void gemm_split_h<64, 64>(device half*, device half*, device half*, device half*, device half*, constant long*, uint2);
++template [[host_name("gemm_split_h_32_128")]] kernel void gemm_split_h<32, 128>(device half*, device half*, device half*, device half*, device half*, constant long*, uint2);
+ 
+ // H[M, F] = silu(X W1^T) * (X W2^T) with W = [W1; W2] ([2F, K]); output split. P: 0 M, 1 F, 2 K
+ template <int BM, int BN>
+@@ -385,7 +386,9 @@ kernel void gate_out(device half* Ah [[buffer(0)]], device half* Al [[buffer(1)]
+     cp.store(tensor<device float, ext2, tensor_inline>(Y, ext2(N, M)).slice(n0, m0));
+ }
+ template [[host_name("gate_in_cm_64_64")]] kernel void gate_in_cm<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device const float*, constant long*, uint2);
++template [[host_name("gate_in_cm_32_128")]] kernel void gate_in_cm<32, 128>(device half*, device half*, device half*, device half*, device half*, device half*, device const float*, constant long*, uint2);
+ template [[host_name("gate_out_64_64")]] kernel void gate_out<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device float*, constant long*, device const float*, uint2);
++template [[host_name("gate_out_32_128")]] kernel void gate_out<32, 128>(device half*, device half*, device half*, device half*, device half*, device half*, device float*, constant long*, device const float*, uint2);
+ 
+ 
+ // H = O * sigmoid(G) as split halves; O [R, C] contiguous, G rows with stride gs. P: 0 R, 1 C, 2 gs
+@@ -406,10 +409,19 @@ INST(64, 64)
+ INST(64, 32)
+ INST(32, 64)
+ INST(128, 64)
++INST(32, 128)
+ """
+ 
+ _LIB = None
+-CFG = {"gemm": (64, 64), "swiglu": (64, 64)}
++# Tiles (rows x cols per threadgroup, 4 simdgroups). Single-product mode uses 32 x 128: 10-30% faster on the
++# pair-stack shapes and bitwise identical to 64 x 64 there (bench/kernels/split/sweep_split_tiles.py). The
++# 3-product (fp32-accurate) mode keeps 64 x 64: other tiles change some results in the last fp32 bit.
++CFG = {"gemm": (64, 64), "swiglu": (64, 64), "gemm_h": (64, 64), "gate_in": (64, 64), "gate_out": (64, 64)}
++CFG_SINGLE = {k: (32, 128) for k in CFG}
++
++
++def _cfg(kind: str) -> tuple:
++    return (CFG_SINGLE if _p([])[7] == 0 else CFG)[kind]
+ 
+ 
+ def _lib():
+@@ -514,7 +526,7 @@ def gemm(xs, ws, bias=None, cfg=None, row_transpose=0, residual=None):  # noqa:
+     wh, wl = ws
+     M, K = xh.shape
+     N = wh.shape[0]
+-    bm, bn = cfg or CFG["gemm"]
++    bm, bn = cfg or _cfg("gemm")
+     y = torch.empty((M, N), device=xh.device, dtype=torch.float32)
+     getattr(_lib(), f"gemm_split_{bm}_{bn}")(
+         xh, xl, wh, wl, y, bias if bias is not None else y,
+@@ -531,7 +543,8 @@ def gemm_h(xs, ws):  # noqa: ANN001, ANN201
+     M, K = xh.shape
+     N = wh.shape[0]
+     y = torch.empty((M, N), device=xh.device, dtype=torch.float16)
+-    _lib().gemm_split_h_64_64(xh, xl, wh, wl, y, _p([M, N, K]), **_grid(M, N, 64, 64))
++    bm, bn = _cfg("gemm_h")
++    getattr(_lib(), f"gemm_split_h_{bm}_{bn}")(xh, xl, wh, wl, y, _p([M, N, K]), **_grid(M, N, bm, bn))
+     return y
+ 
+ 
+@@ -553,7 +566,7 @@ def gemm_swiglu(xs, ws, cfg=None):  # noqa: ANN001, ANN201
+     wh, wl = ws
+     M, K = xh.shape
+     F = wh.shape[0] // 2
+-    bm, bn = cfg or CFG["swiglu"]
++    bm, bn = cfg or _cfg("swiglu")
+     hh = torch.empty((M, F), device=xh.device, dtype=torch.float16)
+     hl = torch.empty_like(hh)
+     getattr(_lib(), f"gemm_swiglu_split_{bm}_{bn}")(xh, xl, wh, wl, hh, hl, _p([M, F, K]), **_grid(M, F, bm, bn))
+@@ -604,8 +617,9 @@ def triangle_mult(module, x, mask, outgoing: bool, residual: bool = False):  # n
+     gh = torch.empty((F, R), device=x.device, dtype=torch.float16)
+     gl = torch.empty_like(gh)
+     m = mask.reshape(R).to(torch.float32).contiguous()
+-    lib.gate_in_cm_64_64(xs[0], xs[1], win[0], win[1], gh, gl, m, _p([R, F, D]),
+-                         threads=(((R + 63) // 64) * 128, (F + 63) // 64, 1), group_size=(128, 1, 1))
++    bw, bx = _cfg("gate_in")
++    getattr(lib, f"gate_in_cm_{bw}_{bx}")(xs[0], xs[1], win[0], win[1], gh, gl, m, _p([R, F, D]),
++                                          threads=(((R + bx - 1) // bx) * 128, (F + bw - 1) // bw, 1), group_size=(128, 1, 1))
+     c = torch.empty((D, R), device=x.device, dtype=torch.float32)
+     fn = lib.tri_contract_out if outgoing else lib.tri_contract_in
+     t = (N + 63) // 64
+@@ -616,8 +630,9 @@ def triangle_mult(module, x, mask, outgoing: bool, residual: bool = False):  # n
+                     threads=(((R + 31) // 32) * 128, 1, 1), group_size=(128, 1, 1))
+     wout = _split_cat(module, ("p_out", "g_out"))
+     y = torch.empty((R, D), device=x.device, dtype=torch.float32)
+-    lib.gate_out_64_64(hs_h, hs_l, xs[0], xs[1], wout[0], wout[1], y, _p([R, D, D, int(residual)]), x2 if residual else y,
+-                       threads=(((D + 63) // 64) * 128, (R + 63) // 64, 1), group_size=(128, 1, 1))
++    bm, bn = _cfg("gate_out")
++    getattr(lib, f"gate_out_{bm}_{bn}")(hs_h, hs_l, xs[0], xs[1], wout[0], wout[1], y, _p([R, D, D, int(residual)]),
++                                        x2 if residual else y, **_grid(R, D, bm, bn))
+     return y.view(B, N, N, D)
+ 
+ 
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index e881eb4..24923ce 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -255,7 +255,7 @@
+     "model/layers/mps_linalg.py": "5733ce811d50d7864294ae72a6451a8db0081c348de3c7bee413a31dd0281a18",
+     "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+     "model/layers/mps_rowwise.py": "910044d9f7de25e108f92ddd7ea5e36beccd1930e996dadc2bff45e8264d8993",
+-    "model/layers/mps_split_gemm.py": "3d03157bba82a997de0daa9bd7e72647b4d1f49a7010beb103f31775fa079ea9",
++    "model/layers/mps_split_gemm.py": "9c366352f5f4acf705e17c19a7fcd3a258a007a6fa6fcecf1c19ff1816325f7e",
+     "model/layers/msa_inference.py": "44767bae81851dd747616b517f9033bc343ac1070432e1cafffe0d6ccd92a670",
+     "model/layers/outer_product_mean.py": "4d69605d0f84850d4a751ab8248f0ad384b416d385254a76ea37f8123ecf6969",
+     "model/layers/pair_averaging.py": "5951251c8bd1dcefe34257cb97d6f827a88808b879c1122da15d53c7e52375a1",
+-- 
+2.50.1 (Apple Git-155)
+

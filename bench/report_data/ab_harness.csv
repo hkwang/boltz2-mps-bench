@@ -1,0 +1,11 @@
+commit,change,config,target,off_runs_s,on_runs_s,off_median_s,on_median_s,delta_s,paired_min_s,paired_max_s,n_pairs,method
+6786dd7,Fused pair-bias LayerNorm + projection,s1,pdl1_hbr35dm,6.916 6.916 6.923,6.809 6.816 6.824,6.916,6.816,-0.1,-0.107,-0.099,3,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+6786dd7,Fused pair-bias LayerNorm + projection,s1,l0092_gal,2.471 2.444 2.438,2.423 2.44 2.43,2.444,2.43,-0.014,-0.048,-0.004,3,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+6786dd7,Fused pair-bias LayerNorm + projection,s32,pdl1_hbr35dm,12.572 12.209 11.857,12.493 11.921 11.68,12.209,11.921,-0.288,-0.288,-0.079,3,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+6786dd7,Fused pair-bias LayerNorm + projection,s32,l0092_gal,4.829 4.868 4.924,4.834 4.894 4.923,4.868,4.894,0.026,-0.001,0.026,3,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+1d975fb,Tensor-op triangle attention (fp16),s1,pdl1_hbr35dm,6.829 6.825,5.991 6.001,6.827,5.996,-0.831,-0.838,-0.824,2,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+1d975fb,Tensor-op triangle attention (fp16),s1,l0092_gal,2.441 2.474,2.319 2.325,2.4575,2.322,-0.135,-0.149,-0.122,2,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+deff97b,Tensor-op token attention,s1,pdl1_hbr35dm,5.996 5.992,5.751 5.745,5.994,5.748,-0.246,-0.247,-0.245,2,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+deff97b,Tensor-op token attention,s1,l0092_gal,2.308 2.336,2.271 2.275,2.322,2.2729999999999997,-0.049,-0.061,-0.037,2,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+uncommitted,Tensor-op triangle attention (exact fp32),s32,pdl1_hbr35dm,11.587 11.846,11.353 11.555,11.7165,11.454,-0.262,-0.291,-0.234,2,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"
+uncommitted,Tensor-op triangle attention (exact fp32),s32,l0092_gal,4.785 4.768,4.751 4.746,4.7765,4.7485,-0.028,-0.034,-0.022,2,"bench_predict.py predict_step (GPU-synced), seed 0, off/on interleaved via env switch"

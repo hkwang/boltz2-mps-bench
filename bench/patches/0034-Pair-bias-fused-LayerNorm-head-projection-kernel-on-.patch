@@ -1,0 +1,182 @@
+From 6786dd7bb8ba0456e57c2492d72891b77ef6ceac Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 06:59:08 -0800
+Subject: [PATCH 34/36] Pair bias: fused LayerNorm + head projection kernel on
+ MPS (split-GEMM mode)
+
+AttentionPairBias.proj_z (LayerNorm(128) + Linear(128 -> H), per pairformer
+layer) as one fp32 kernel: one simdgroup per pair row, writes [1, H, A, B]
+directly. N=274: 0.66 -> 0.35 ms; error vs fp64 4e-7 (MPS path 1.3e-6).
+Not bitwise. Validated as s1j/s32j: l0092 seeds 0-19 all in the fp32 mode
+(A-mode 0,1,2,4,8,11,15,17,18), pdl1 seeds 0-2 and the crystal set
+(15 runs) equal to fp32 at 0.01 A. Harness predict_step pdl1 s1
+6.92 -> 6.82 s, s32 ~-0.2 s. BOLTZ_MPS_LN_PROJ=0 disables.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/model/layers/attentionv2.py     | 18 ++++++++-
+ src/boltz/model/layers/mps_split_gemm.py  | 47 +++++++++++++++++++++++
+ src/boltz/upstream/contract.json          |  4 +-
+ tests/model/layers/test_mps_split_gemm.py | 19 +++++++++
+ 4 files changed, 84 insertions(+), 4 deletions(-)
+
+diff --git a/src/boltz/model/layers/attentionv2.py b/src/boltz/model/layers/attentionv2.py
+index e3332d8..1be9435 100644
+--- a/src/boltz/model/layers/attentionv2.py
++++ b/src/boltz/model/layers/attentionv2.py
+@@ -6,7 +6,7 @@ from einops.layers.torch import Rearrange
+ from torch import Tensor, nn
+ 
+ import boltz.model.layers.initialize as init
+-from boltz.model.layers import mps_atom_attention
++from boltz.model.layers import mps_atom_attention, mps_split_gemm
+ 
+ 
+ class AttentionPairBias(nn.Module):
+@@ -61,6 +61,20 @@ class AttentionPairBias(nn.Module):
+         self.proj_o = nn.Linear(c_s, c_s, bias=False)
+         init.final_init_(self.proj_o.weight)
+ 
++    def _pair_bias(self, z: Tensor) -> Tensor:
++        """proj_z(z); on MPS with split GEMMs, LayerNorm + head projection in one fp32 kernel."""
++        if (
++            self.compute_pair_bias
++            and z.device.type == "mps"
++            and not torch.is_grad_enabled()
++            and mps_split_gemm.enabled()
++            and mps_split_gemm.ln_proj_ok(z, self.num_heads)
++            and self.proj_z[1].weight.dtype == torch.float32
++        ):
++            norm, lin = self.proj_z[0], self.proj_z[1]
++            return mps_split_gemm.ln_proj_heads(z, norm.weight, norm.bias, norm.eps, lin.weight)
++        return self.proj_z(z)
++
+     def forward(
+         self,
+         s: Tensor,
+@@ -94,7 +108,7 @@ class AttentionPairBias(nn.Module):
+         k = self.proj_k(k_in).view(B, -1, self.num_heads, self.head_dim)
+         v = self.proj_v(k_in).view(B, -1, self.num_heads, self.head_dim)
+ 
+-        bias = self.proj_z(z)
++        bias = self._pair_bias(z)
+         bias = (bias if multiplicity == 1 else bias.repeat_interleave(multiplicity, 0))
+ 
+         g = self.proj_g(s).sigmoid()
+diff --git a/src/boltz/model/layers/mps_split_gemm.py b/src/boltz/model/layers/mps_split_gemm.py
+index db7e6d3..c38e8b2 100644
+--- a/src/boltz/model/layers/mps_split_gemm.py
++++ b/src/boltz/model/layers/mps_split_gemm.py
+@@ -135,6 +135,31 @@ kernel void ln_split128_tri(device const float* x [[buffer(0)]], device const fl
+     if (lane < 4) tb[((long)lane * P[4] + a) * P[5] + bb] = t[lane] * 1.4426950408889634f;
+ }
+ 
++// Pair-bias projection: out[h][row] = LN(x[row]) . Wp[h] for h < H (fp32 throughout; no normalized rows are
++// written). Rows as in ln_split128 (P: 0 D=128, 1 a stride, 2 b stride, 3 B, 4 A, 5 H).
++kernel void ln_proj128(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
++                       device const float* b [[buffer(2)]], device const float* wp [[buffer(3)]],
++                       device float* out [[buffer(4)]], constant long* P [[buffer(5)]], constant float& eps [[buffer(6)]],
++                       uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
++                       ushort lane [[thread_index_in_simdgroup]]) {
++    const long row = (long)tg * 8 + sg;
++    const long R = P[3] * P[4];
++    if (row >= R) return;
++    const long a = row / P[3], bb = row - a * P[3];
++    const float4 v = *(device const float4*)(x + a * P[1] + bb * P[2] + lane * 4);
++    const float mean = simd_sum(v.x + v.y + v.z + v.w) * (1.0f / 128.0f);
++    const float4 d = v - mean;
++    const float rstd = rsqrt(simd_sum(dot(d, d)) * (1.0f / 128.0f) + eps);
++    const float4 y = d * rstd * *(device const float4*)(w + lane * 4) + *(device const float4*)(b + lane * 4);
++    const int H = (int)P[5];
++    float mine = 0.0f;
++    for (int h = 0; h < H; ++h) {
++        const float t = simd_sum(dot(y, *(device const float4*)(wp + h * 128 + lane * 4)));
++        if (lane == h) mine = t;
++    }
++    if (lane < H) out[(long)lane * R + row] = mine;
++}
++
+ // Y[M, N] = X W^T (+ bias), X and W split. P: 0 M, 1 N, 2 K, 3 has_bias, 4 T (row transpose, 0 = off), 5 add residual Rz
+ template <int BM, int BN>
+ kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
+@@ -485,6 +510,28 @@ def ln_split_tri(x3: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps
+     return hi, lo, tb
+ 
+ 
++def ln_proj_heads(z: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float, wp: torch.Tensor):
++    """fp32 [1, A, B, 128] -> [1, H, A, B]: LayerNorm (affine) then a bias-free projection to H <= 32 heads,
++    in one pass over z (the pair-bias ``proj_z`` of AttentionPairBias)."""
++    _, A, Bn, D = z.shape
++    H = wp.shape[0]
++    x3 = z[0]
++    out = torch.empty((1, H, A, Bn), device=z.device, dtype=torch.float32)
++    _lib().ln_proj128(x3, weight, bias, wp, out, [D, x3.stride(0), x3.stride(1), Bn, A, H], float(eps),
++                      threads=(((A * Bn + 7) // 8) * 256, 1, 1), group_size=(256, 1, 1))
++    return out
++
++
++LN_PROJ_ENV_VAR = "BOLTZ_MPS_LN_PROJ"  # fused pair-bias LayerNorm + head projection (default on)
++
++
++def ln_proj_ok(z: torch.Tensor, H: int) -> bool:
++    if os.environ.get(LN_PROJ_ENV_VAR, "1").strip().lower() in ("0", "off", "false"):
++        return False
++    return (z.dim() == 4 and z.shape[0] == 1 and z.dtype == torch.float32 and z.device.type == "mps"
++            and H <= 32 and _ln128_ok(z[0]))
++
++
+ def _ln128_ok(x3: torch.Tensor) -> bool:
+     return (x3.shape[-1] == 128 and x3.stride(-1) == 1 and x3.stride(0) % 4 == 0 and x3.stride(1) % 4 == 0
+             and x3.storage_offset() % 4 == 0)
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index e66d6e0..a2e99f7 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -243,7 +243,7 @@
+     "model/fast_load.py": "31cec5eb71855089fd0206a9ca97faa22b57bcc06cac1e4520b6a1fa1f91ed72",
+     "model/layers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/attention.py": "db5e82121daacd1865999aa8ce6357596454f24a76c8f82f090cf87274bdd3d1",
+-    "model/layers/attentionv2.py": "c7a8305197de7527bede06b9b78c366b3e3865455d4244c84051a594ac97ce13",
++    "model/layers/attentionv2.py": "67aa6740a8f9c508c97f8489ce271ed76efb7d979a3b7ca58d9a55cdd0e1468e",
+     "model/layers/confidence_utils.py": "afa36d9976ea5f4c33257914e84c06ea213fa1d66c16b74e5a49350ec69e284b",
+     "model/layers/denoiser_inference.py": "629f51038c8b2518b074f4efa8dfff13319d25f09d671975610fd0bab8e1b95d",
+     "model/layers/dropout.py": "cb22161a9683a8d9d16866f4fd3d1ece2cce663e2e4ed738bcd3bd23f47a77b6",
+@@ -255,7 +255,7 @@
+     "model/layers/mps_linalg.py": "5733ce811d50d7864294ae72a6451a8db0081c348de3c7bee413a31dd0281a18",
+     "model/layers/mps_precision.py": "d7534c42e0929e355532c9ca1b72d3a3f56a80289b314eb7466c9495586e99ab",
+     "model/layers/mps_rowwise.py": "910044d9f7de25e108f92ddd7ea5e36beccd1930e996dadc2bff45e8264d8993",
+-    "model/layers/mps_split_gemm.py": "e2f82dd6d128bc6a07c8a53876b6c887b1ca12ed1be9d0f8338730387fe729af",
++    "model/layers/mps_split_gemm.py": "5acb29e7993dd1af70200e79667507aa960df3aeaf36bb8d59bc266d8bcd082b",
+     "model/layers/msa_inference.py": "44767bae81851dd747616b517f9033bc343ac1070432e1cafffe0d6ccd92a670",
+     "model/layers/outer_product_mean.py": "4d69605d0f84850d4a751ab8248f0ad384b416d385254a76ea37f8123ecf6969",
+     "model/layers/pair_averaging.py": "5951251c8bd1dcefe34257cb97d6f827a88808b879c1122da15d53c7e52375a1",
+diff --git a/tests/model/layers/test_mps_split_gemm.py b/tests/model/layers/test_mps_split_gemm.py
+index 42a3158..80d0bde 100644
+--- a/tests/model/layers/test_mps_split_gemm.py
++++ b/tests/model/layers/test_mps_split_gemm.py
+@@ -178,3 +178,22 @@ def test_attention_half_inputs(monkeypatch):
+     assert not torch.equal(outs["0"], outs["1"])
+     assert _rel(outs["1"], outs["0"]) < 2e-3
+     assert _rel(outs["f16"], outs["0"]) < 4e-3
++
++
++@pytest.mark.parametrize("n", [37, 70])
++def test_pair_bias_ln_proj(n, monkeypatch):
++    """AttentionPairBias.proj_z (LayerNorm + head projection) fused into one fp32 kernel."""
++    from boltz.model.layers.attentionv2 import AttentionPairBias
++
++    m = _randomize(AttentionPairBias(c_s=64, c_z=128, num_heads=16)).to("mps").eval()
++    z = torch.randn(1, n, n, 128, device="mps")
++    with torch.no_grad():
++        monkeypatch.setenv(mps_split_gemm.ENV_VAR, "0")
++        ref = m._pair_bias(z)
++        monkeypatch.setenv(mps_split_gemm.ENV_VAR, "1")
++        assert mps_split_gemm.ln_proj_ok(z, 16)
++        out = m._pair_bias(z)
++        cpu = m.cpu().proj_z(z.cpu())
++    assert out.shape == ref.shape == (1, 16, n, n)
++    e_fused, e_fp32 = _rel(out.cpu(), cpu), _rel(ref.cpu(), cpu)
++    assert e_fused < 4e-6 and e_fused < 4 * e_fp32 + 1e-7, (e_fused, e_fp32)
+-- 
+2.50.1 (Apple Git-155)
+

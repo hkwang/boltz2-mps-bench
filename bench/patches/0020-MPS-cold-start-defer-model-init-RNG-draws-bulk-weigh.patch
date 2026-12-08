@@ -1,0 +1,521 @@
+From 6c7d301cfd9c7fbf719f3fa441b189964fad6176 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Mon, 7 Dec 2026 01:37:16 -0800
+Subject: [PATCH 20/36] MPS cold start: defer model-init RNG draws, bulk weight
+ move, fast CLI exit
+
+- fast_load.count_init_draws skips the ~5e8 default-init CPU draws while
+  building a model for a strict load; DeferredDraws replays the same count
+  on a cloned generator in a background thread and installs the state before
+  data loading (bit-identical RNG stream; falls back to a normal build if any
+  other draw interleaves).
+- KeepOnDeviceStrategy.model_to_device moves weights in 256 MiB chunks
+  (cat -> one copy -> foreach_copy) instead of 5k per-tensor copies.
+- boltz console entry: after a local predict, run atexit handlers, flush and
+  os._exit (BOLTZ_FAST_EXIT=0 disables); skips ~0.4 s of interpreter teardown.
+- fused denoiser: token attention as a torch.library custom op so the
+  experimental BOLTZ_FUSED_DENOISER_COMPILE path traces.
+
+Outputs bit-identical (l0092, pdl1). Cold l0092 s1g 8.3 -> 7.15 s (harness).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/main.py                             |  30 ++-
+ src/boltz/model/fast_load.py                  | 181 ++++++++++++++++++
+ .../layers/fused_diffusion_transformer.py     |  11 +-
+ src/boltz/serve.py                            |  41 ++++
+ src/boltz/upstream/contract.json              |   7 +-
+ tests/model/test_fast_load.py                 | 101 ++++++++++
+ 6 files changed, 365 insertions(+), 6 deletions(-)
+ create mode 100644 src/boltz/model/fast_load.py
+ create mode 100644 tests/model/test_fast_load.py
+
+diff --git a/src/boltz/main.py b/src/boltz/main.py
+index 5b0501b..e655210 100644
+--- a/src/boltz/main.py
++++ b/src/boltz/main.py
+@@ -1202,7 +1202,7 @@ def _set_rng_states(states: tuple) -> None:
+     torch.random.set_rng_state(states[2])
+ 
+ 
+-def _load_model(model_cls, checkpoint: Path, **kwargs):  # noqa: ANN001, ANN202
++def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **kwargs):  # noqa: ANN001, ANN202, FBT001, FBT002
+     """``model_cls.load_from_checkpoint`` with a strict load, optionally cached.
+ 
+     Building the model draws from the CPU RNGs (default layer initialization),
+@@ -1210,7 +1210,13 @@ def _load_model(model_cls, checkpoint: Path, **kwargs):  # noqa: ANN001, ANN202
+     replays the RNG states that the original load ended with, and is used only
+     when the RNG states before the load match a recorded load (as they do for
+     the same --seed); otherwise the model is loaded again.
++
++    With ``defer_init_draws`` (uncached loads only), the torch CPU draws are
++    skipped during construction and replayed on a background thread; the
++    caller must call ``fast_load.finish_pending()`` before the global CPU RNG
++    is used again (the MPS strategy does so in ``model_to_device``).
+     """
++    from boltz.model import fast_load
+     from boltz.model.layers.initialize import skip_trunc_normal_init
+ 
+     def load():  # noqa: ANN202
+@@ -1218,7 +1224,16 @@ def _load_model(model_cls, checkpoint: Path, **kwargs):  # noqa: ANN001, ANN202
+             return model_cls.load_from_checkpoint(checkpoint, strict=True, **kwargs)
+ 
+     if _MODEL_CACHE is None:
+-        return load()
++        if not defer_init_draws:
++            return load()
++        before = _rng_states()
++        with fast_load.count_init_draws() as count:
++            model = load()
++        if not count.ok:  # some other draw interleaved: cannot replay in order
++            _set_rng_states(before)
++            return load()
++        fast_load.defer(count.state, count.draws)
++        return model
+     st = Path(checkpoint).stat()
+     key = (
+         f"{model_cls.__module__}.{model_cls.__qualname__}",
+@@ -1259,6 +1274,15 @@ def _keep_on_device_strategy():  # noqa: ANN202
+     from pytorch_lightning.strategies import SingleDeviceStrategy
+ 
+     class KeepOnDeviceStrategy(SingleDeviceStrategy):
++        def model_to_device(self) -> None:
++            from boltz.model import fast_load
++
++            # A few large copies instead of one host-to-device copy per tensor.
++            fast_load.bulk_to_device(self.model, self.root_device)
++            super().model_to_device()
++            # Deferred model-init RNG draws must land before data loading.
++            fast_load.finish_pending()
++
+         def teardown(self) -> None:
+             module, self._lightning_module = self._lightning_module, None
+             try:
+@@ -1998,6 +2022,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             checkpoint,
+             predict_args=predict_args,
+             map_location=map_location,
++            defer_init_draws=accelerator == "mps",
+             diffusion_process_args=asdict(diffusion_params),
+             ema=False,
+             use_kernels=not no_kernels,
+@@ -2114,6 +2139,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             affinity_checkpoint,
+             predict_args=predict_affinity_args,
+             map_location=map_location,
++            defer_init_draws=accelerator == "mps",
+             diffusion_process_args=asdict(diffusion_params),
+             ema=False,
+             pairformer_args=asdict(pairformer_args),
+diff --git a/src/boltz/model/fast_load.py b/src/boltz/model/fast_load.py
+new file mode 100644
+index 0000000..7ca5ddb
+--- /dev/null
++++ b/src/boltz/model/fast_load.py
+@@ -0,0 +1,181 @@
++"""Faster model loading: deferred initialization draws and bulk device moves.
++
++Building a model before a strict ``load_state_dict`` draws ~5e8 numbers from
++the global CPU torch RNG (default ``nn.Linear`` initialization) only to
++overwrite them. Seeded featurization later continues from that RNG stream, so
++the draws cannot simply be dropped. ``count_init_draws`` skips them while
++counting, and ``DeferredDraws`` advances a copy of the generator by the same
++count on a background thread; ``finish()`` installs the advanced state, which
++is bit-identical to the state a normal construction would leave.
++
++``bulk_to_device`` moves a module's parameters and buffers in a few large
++copies instead of one host-to-device copy per tensor (5k tensors on MPS).
++"""
++
++from __future__ import annotations
++
++import threading
++from typing import Optional
++
++import torch
++
++_CHUNK = 1 << 24  # floats per replay draw (64 MiB scratch)
++
++
++class count_init_draws:  # noqa: N801
++    """Context manager: construct a module without its CPU RNG draws.
++
++    Skips in-place ``uniform_``/``normal_`` draws that consume exactly one
++    32-bit output of the global CPU generator per element: float32,
++    contiguous, default generator (``normal_`` also needs >= 16 elements, its
++    vectorized path); every other call runs normally. After exit, ``draws``
++    is the number of skipped outputs and ``ok`` is False if anything else
++    consumed the global CPU generator (then the skipped draws cannot be
++    replayed in order and the caller must rebuild normally).
++
++    Patches the two ``torch.Tensor`` methods for the duration (not
++    thread-safe against concurrent draws elsewhere in the process).
++    """
++
++    def __enter__(self) -> count_init_draws:
++        self.state = torch.random.get_rng_state()
++        self.draws = 0
++        self._orig = (torch.Tensor.uniform_, torch.Tensor.normal_)
++        uniform, normal = self._orig
++
++        def skippable(t: torch.Tensor, generator: Optional[torch.Generator]) -> bool:
++            return (
++                generator is None
++                and t.device.type == "cpu"
++                and t.dtype == torch.float32
++                and t.is_contiguous()
++                and not torch.overrides.has_torch_function((t,))
++            )
++
++        def uniform_(t, *args, generator=None, **kw):  # noqa: ANN001, ANN002, ANN003, ANN202
++            if skippable(t, generator):
++                self.draws += t.numel()
++                return t
++            return uniform(t, *args, generator=generator, **kw)
++
++        def normal_(t, *args, generator=None, **kw):  # noqa: ANN001, ANN002, ANN003, ANN202
++            if skippable(t, generator) and t.numel() >= 16:  # noqa: PLR2004
++                self.draws += t.numel()
++                return t
++            return normal(t, *args, generator=generator, **kw)
++
++        torch.Tensor.uniform_, torch.Tensor.normal_ = uniform_, normal_
++        return self
++
++    def __exit__(self, *exc) -> None:  # noqa: ANN002
++        torch.Tensor.uniform_, torch.Tensor.normal_ = self._orig
++        self.ok = torch.equal(torch.random.get_rng_state(), self.state)
++
++
++def advance_cpu_rng(state: torch.Tensor, draws: int) -> torch.Tensor:
++    """The CPU generator state after ``draws`` float32 uniform draws from ``state``."""
++    g = torch.Generator()
++    g.set_state(state)
++    buf = torch.empty(min(draws, _CHUNK))
++    left = draws
++    while left:
++        n = min(left, _CHUNK)
++        buf[:n].uniform_(generator=g)
++        left -= n
++    return g.get_state()
++
++
++class DeferredDraws:
++    """Advance the global CPU RNG by ``draws`` on a background thread.
++
++    The global generator must not be used until ``finish()``; ``finish``
++    checks that it was not and then installs the advanced state.
++    """
++
++    def __init__(self, state: torch.Tensor, draws: int) -> None:
++        self.state = state
++        self.result: Optional[torch.Tensor] = None
++        self.error: Optional[BaseException] = None
++
++        def run() -> None:
++            try:
++                self.result = advance_cpu_rng(state, draws)
++            except BaseException as e:  # noqa: BLE001
++                self.error = e
++
++        self.thread = threading.Thread(target=run, name="boltz-rng-replay", daemon=True)
++        self.thread.start()
++
++    def finish(self) -> None:
++        self.thread.join()
++        if self.error is not None:
++            raise self.error
++        if not torch.equal(torch.random.get_rng_state(), self.state):
++            msg = "global CPU RNG was used while model-init draws were deferred"
++            raise RuntimeError(msg)
++        torch.random.set_rng_state(self.result)
++
++
++_pending: Optional[DeferredDraws] = None
++
++
++def defer(state: torch.Tensor, draws: int) -> None:
++    """Start replaying ``draws`` from ``state``; see ``finish_pending``."""
++    global _pending  # noqa: PLW0603
++    finish_pending()
++    _pending = DeferredDraws(state, draws)
++
++
++def finish_pending() -> None:
++    """Install the RNG state of a deferred replay, if one is pending."""
++    global _pending  # noqa: PLW0603
++    p, _pending = _pending, None
++    if p is not None:
++        p.finish()
++
++
++@torch.no_grad()
++def bulk_to_device(module: torch.nn.Module, device: torch.device, chunk_bytes: int = 256 << 20) -> None:
++    """Move CPU parameters and buffers of ``module`` to ``device`` in large copies.
++
++    Values are copied exactly; every tensor gets its own (contiguous) device
++    storage, as with ``module.to``. Non-contiguous tensors are left for the
++    caller's ``module.to``.
++    """
++    def eligible(t: Optional[torch.Tensor]) -> bool:
++        return t is not None and t.device.type == "cpu" and t.is_contiguous()
++
++    tensors: dict[int, torch.Tensor] = {}  # shared tensors are moved once
++    for m in module.modules():
++        for t in (*m._parameters.values(), *m._buffers.values()):
++            if eligible(t):
++                tensors.setdefault(id(t), t)
++    moved: dict[int, torch.Tensor] = {}
++    by_dtype: dict[torch.dtype, list] = {}
++    for t in tensors.values():
++        by_dtype.setdefault(t.dtype, []).append(t)
++    for dtype, ts in by_dtype.items():
++        esize = torch.empty((), dtype=dtype).element_size()
++        i = 0
++        while i < len(ts):
++            group, size = [], 0
++            while i < len(ts) and (not group or size + ts[i].numel() * esize <= chunk_bytes):
++                group.append(ts[i])
++                size += ts[i].numel() * esize
++                i += 1
++            staging = torch.cat([t.reshape(-1) for t in group]).to(device)
++            dst, src, off = [], [], 0
++            for t in group:
++                d = torch.empty(t.shape, dtype=dtype, device=device)
++                dst.append(d)
++                src.append(staging[off : off + t.numel()].view(t.shape))
++                off += t.numel()
++                moved[id(t)] = d
++            torch._foreach_copy_(dst, src)
++    for m in module.modules():
++        for p in m._parameters.values():
++            if p is not None and id(p) in moved:
++                p.data = moved[id(p)]
++        for name, b in m._buffers.items():
++            if b is not None and id(b) in moved:
++                m._buffers[name] = moved[id(b)]
+diff --git a/src/boltz/model/layers/fused_diffusion_transformer.py b/src/boltz/model/layers/fused_diffusion_transformer.py
+index 37561cd..a6a640c 100644
+--- a/src/boltz/model/layers/fused_diffusion_transformer.py
++++ b/src/boltz/model/layers/fused_diffusion_transformer.py
+@@ -276,12 +276,21 @@ def _gemm_ok() -> bool:
+     return _GEMM_OK
+ 
+ 
+-def _token_attention(q, k, v, g, mb, tb):  # noqa: ANN001, ANN202
++@torch.library.custom_op("boltz::mps_token_attention", mutates_args=())
++def _token_attention(
++    q: Tensor, k: Tensor, v: Tensor, g: Tensor, mb: Tensor, tb: Tensor
++) -> Tensor:
++    """The Metal token-attention kernel as one opaque op (traceable by torch.compile)."""
+     from boltz.model.layers.triangular_attention.mps_kernel import token_attention
+ 
+     return token_attention(q, k, v, g, mb, tb)
+ 
+ 
++@_token_attention.register_fake
++def _(q, k, v, g, mb, tb):  # noqa: ANN001, ANN202
++    return q.new_empty(q.shape)
++
++
+ def _attention_block(a, qkvg, bm, gate, w_o, lin, B, N, D, H, dh):  # noqa: ANN001, ANN202, N803
+     """Gated pair-bias attention + residual update with PyTorch ops (fp32 scores)."""
+     q = qkvg[:, :, 0].transpose(1, 2).reshape(B * H, N, dh)
+diff --git a/src/boltz/serve.py b/src/boltz/serve.py
+index c828b48..c9b22a8 100644
+--- a/src/boltz/serve.py
++++ b/src/boltz/serve.py
+@@ -99,9 +99,50 @@ def launch() -> None:
+             sys.exit(1)
+     from boltz.main import cli
+ 
++    if len(sys.argv) > 1 and sys.argv[1] == "predict" and _fast_exit_enabled():
++        try:
++            cli.main()
++        except SystemExit as e:
++            _fast_exit(e.code)
++        _fast_exit(0)
+     sys.exit(cli())
+ 
+ 
++FAST_EXIT_ENV_VAR = "BOLTZ_FAST_EXIT"
++
++
++def _fast_exit_enabled() -> bool:
++    return os.environ.get(FAST_EXIT_ENV_VAR, "1").strip().lower() not in ("0", "false", "off")
++
++
++def _fast_exit(code: object) -> None:
++    """Exit after a finished CLI run without tearing down the interpreter.
++
++    Interpreter finalization after a prediction (thousands of modules and the
++    model's objects) takes ~0.4 s. All outputs are written and closed by then,
++    so run the atexit handlers, flush the standard streams and leave.
++    Set BOLTZ_FAST_EXIT=0 for a normal interpreter shutdown.
++    """
++    import atexit
++
++    if code is None:
++        status = 0
++    elif isinstance(code, int):
++        status = code
++    else:  # sys.exit("message") semantics
++        print(code, file=sys.stderr)
++        status = 1
++    try:
++        atexit._run_exitfuncs()  # noqa: SLF001
++    finally:
++        for stream in (sys.stdout, sys.stderr):
++            try:
++                stream.flush()
++            except Exception:  # noqa: BLE001, S110
++                pass
++        os._exit(status)
++
++
+ # --------------------------------------------------------------------- server
+ 
+ 
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index c62b6b6..0533761 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -238,8 +238,9 @@
+     "data/write/pdb.py": "bf7f59ca039609db870048eb6f6ab3e99112a4680fc3d9592cedf7ac17f0e8d2",
+     "data/write/utils.py": "d8fcef78ce2a67b01a76bbb5433a22d83862b7fb382d7973e1c797a46262e32d",
+     "data/write/writer.py": "33e9c462e8f943830f2bc9a0f01ba8c08a50124dff3ebfbfd9a4035638e027ec",
+-    "main.py": "ee0af476a83017aab4ea11a8ae2d38c148c7c5afc5f227d327cb68ca6a329ec7",
++    "main.py": "c88b0445c409bc0f9bb8292eb99559314b0ad1407d46e490cc3f995989e13238",
+     "model/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
++    "model/fast_load.py": "768373cba71ac5cbafec129a12f29f21557c5884b617bf5e831d19ca087e2174",
+     "model/layers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/attention.py": "db5e82121daacd1865999aa8ce6357596454f24a76c8f82f090cf87274bdd3d1",
+     "model/layers/attentionv2.py": "2d977e8d1a6c0869846be73db280a2b09fbd4f56574846e876d68b7e7ca9ec80",
+@@ -247,7 +248,7 @@
+     "model/layers/denoiser_inference.py": "629f51038c8b2518b074f4efa8dfff13319d25f09d671975610fd0bab8e1b95d",
+     "model/layers/dropout.py": "cb22161a9683a8d9d16866f4fd3d1ece2cce663e2e4ed738bcd3bd23f47a77b6",
+     "model/layers/flashpairformer.py": "7f10dcf12df9e63e043b8e2d38803666ec7519489c1161bb12544da7e388cc3e",
+-    "model/layers/fused_diffusion_transformer.py": "82a5e8feee1f6a0022047fc85f1530b2c10fa4d6d73d6ff0e8bef0c04563e237",
++    "model/layers/fused_diffusion_transformer.py": "876d4c9411c1f16c4d528407d856013450110dfc7fa867c52ab77f4e389e0834",
+     "model/layers/initialize.py": "803748c97af60dbb0e19282a2508ba0205a4a9dcb3764e12357a933f0f36d964",
+     "model/layers/mps_gemm.py": "14f5741bc65b89874ee4a9f158f4b843916db5737f6a47af2b2a1be9d38850f4",
+     "model/layers/mps_linalg.py": "5733ce811d50d7864294ae72a6451a8db0081c348de3c7bee413a31dd0281a18",
+@@ -302,7 +303,7 @@
+     "model/potentials/schedules.py": "3c4fe0ca97a122e8d3148dc7e5401b2ac1b112f3806a2e98351d719086e9534f",
+     "scripts/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "scripts/fix_macos_libomp.py": "16320ca6be6a6df00cb0ec656e27554cbe3d3ab227164f9a10b3e821f6930e40",
+-    "serve.py": "e02c33031603e8fd8d66d86e77c817ee975b5eb7467bef4dbc0021cb719fcbed",
++    "serve.py": "ac4d1d5e64723f283bf7086be6102d29074457e7bce59abc65dcc1116bfb50f5",
+     "upstream/__init__.py": "cb24737d484ed7e126729a82bd01f14b110a2f498dca8e8dfdeda1e9335be4f6",
+     "upstream/__main__.py": "ec428a0a4cb20dfff18d98989480f490e36bfe1fc1d74d002892c8c1281aa9a9",
+     "upstream/blackwell.py": "11cb1d6419ef0c13f3ca1ed057afeeea24b188695c75cbcfa69c239d4c669778",
+diff --git a/tests/model/test_fast_load.py b/tests/model/test_fast_load.py
+new file mode 100644
+index 0000000..6009d85
+--- /dev/null
++++ b/tests/model/test_fast_load.py
+@@ -0,0 +1,101 @@
++import pytest
++import torch
++from torch import nn
++
++from boltz.model import fast_load
++
++
++class _Net(nn.Module):
++    def __init__(self) -> None:
++        super().__init__()
++        self.a = nn.Linear(37, 64)
++        self.b = nn.Linear(64, 3, bias=False)
++        self.tied = nn.Linear(64, 64)
++        self.tied2 = nn.Linear(64, 64)
++        self.tied2.weight = self.tied.weight  # shared parameter
++        self.emb = nn.Embedding(11, 64)  # normal_ init
++        self.register_buffer("buf", torch.arange(5.0))
++        self.register_buffer("nonpersistent", torch.tensor(0.0), persistent=False)
++
++
++class _NetOtherDraw(nn.Module):
++    def __init__(self) -> None:
++        super().__init__()
++        self.a = nn.Linear(16, 16)
++        self.p = nn.Parameter(torch.randn(4, 4))  # not an in-place draw
++
++
++class _NetSmallNormal(nn.Module):
++    def __init__(self) -> None:
++        super().__init__()
++        self.a = nn.Linear(16, 16)
++        nn.init.normal_(self.a.bias[:8])  # < 16 elements: not skippable
++
++
++def test_deferred_draws_reproduce_rng_state() -> None:
++    torch.manual_seed(1234)
++    ref = _Net()
++    ref_state = torch.random.get_rng_state()
++    ref_next = torch.rand(7)
++
++    torch.manual_seed(1234)
++    with fast_load.count_init_draws() as count:
++        net = _Net()
++    assert count.ok
++    assert count.draws > 0
++    fast_load.defer(count.state, count.draws)
++    fast_load.finish_pending()
++    assert torch.equal(torch.random.get_rng_state(), ref_state)
++    assert torch.equal(torch.rand(7), ref_next)
++    assert torch.equal(net.buf, ref.buf)
++
++
++@pytest.mark.parametrize("cls", [_NetOtherDraw, _NetSmallNormal])
++def test_other_draws_are_detected(cls) -> None:  # noqa: ANN001
++    torch.manual_seed(0)
++    with fast_load.count_init_draws() as count:
++        cls()
++    assert not count.ok
++    # Methods are restored.
++    t = torch.empty(32)
++    torch.manual_seed(0)
++    s = torch.random.get_rng_state()
++    t.uniform_()
++    assert not torch.equal(torch.random.get_rng_state(), s)
++
++
++def test_finish_detects_rng_use_while_pending() -> None:
++    torch.manual_seed(0)
++    with fast_load.count_init_draws() as count:
++        _Net()
++    fast_load.defer(count.state, count.draws)
++    torch.rand(3)  # illegal use of the global generator
++    with pytest.raises(RuntimeError, match="deferred"):
++        fast_load.finish_pending()
++
++
++def test_advance_matches_chunked_draws() -> None:
++    torch.manual_seed(5)
++    s = torch.random.get_rng_state()
++    for n in (1, 17, 1000):
++        torch.empty(n).uniform_()
++    want = torch.random.get_rng_state()
++    assert torch.equal(fast_load.advance_cpu_rng(s, 1018), want)
++
++
++@pytest.mark.mps
++@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
++def test_bulk_to_device_matches_to() -> None:
++    torch.manual_seed(0)
++    net = _Net()
++    want = {k: v.clone() for k, v in net.state_dict().items()}
++    fast_load.bulk_to_device(net, torch.device("mps"), chunk_bytes=4096)
++    assert net.tied2.weight is net.tied.weight
++    assert all(p.device.type == "mps" for p in net.parameters())
++    assert all(b.device.type == "mps" for b in net.buffers())
++    got = net.state_dict()
++    assert set(got) == set(want)
++    for k in want:
++        assert torch.equal(got[k].cpu(), want[k]), k
++    assert net.nonpersistent.device.type == "mps"
++    net.to("mps")  # no-op afterwards
+-- 
+2.50.1 (Apple Git-155)
+

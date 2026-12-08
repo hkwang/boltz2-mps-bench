@@ -1,0 +1,33 @@
+USDT:2026-12-06 10:00:14 48514:11194693 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-06 10:00:14 48514:11194693 SyncActivityProfilerHandler.cpp:46] profiler_stop
+tokens 274 atoms 2037
+score call (synced): 42.7 ms
+enqueue-only per call: 21.2 ms; total incl drain 42.7 ms
+---------------------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                       Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg    # of Calls  
+---------------------------  ------------  ------------  ------------  ------------  ------------  ------------  
+               aten::linear        52.59%      14.491ms        56.02%      15.436ms      11.856us          1302  
+                  aten::bmm        15.25%       4.202ms        15.25%       4.202ms      18.926us           222  
+                  aten::mul         3.41%     938.372us         3.63%       1.000ms       1.334us           750  
+                aten::empty         3.25%     895.577us         3.25%     895.577us       0.328us          2733  
+                  aten::add         2.60%     716.473us         2.65%     730.390us       1.275us           573  
+               aten::einsum         2.30%     635.056us        20.94%       5.770ms      26.714us           216  
+    aten::native_layer_norm         2.21%     609.819us         3.95%       1.088ms       2.855us           381  
+                 aten::view         2.16%     595.202us         2.16%     595.202us       0.122us          4866  
+                aten::copy_         2.12%     585.165us         2.32%     639.466us       1.077us           594  
+              aten::sigmoid         1.94%     535.805us         1.94%     535.805us       1.191us           450  
+              aten::permute         1.29%     356.687us         1.76%     485.684us       0.415us          1170  
+                  aten::div         1.19%     327.048us         1.47%     406.381us       4.105us            99  
+              aten::flatten         1.11%     306.410us         1.95%     536.277us       0.198us          2715  
+           aten::as_strided         0.97%     267.563us         0.97%     267.563us       0.111us          2421  
+           aten::layer_norm         0.86%     236.662us         4.81%       1.325ms       3.477us           381  
+            aten::unsqueeze         0.83%     227.658us         1.14%     313.477us       0.380us           825  
+              aten::reshape         0.59%     161.693us         2.77%     764.128us       1.348us           567  
+                  aten::sub         0.58%     160.497us         0.80%     219.458us       2.438us            90  
+                 aten::silu         0.55%     152.878us         0.55%     152.878us       1.592us            96  
+    aten::repeat_interleave         0.36%      99.886us         2.04%     561.091us       4.562us           123  
+             aten::_softmax         0.32%      87.044us         0.32%      87.044us       0.967us            90  
+                aten::clone         0.32%      87.005us         2.88%     794.057us       2.786us           285  
+---------------------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 27.554ms
+

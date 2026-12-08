@@ -1,0 +1,18 @@
+fp32 l0092_gal r0        12.88 real         5.97 user         1.43 sys power: 15W 39%; AC attached powermode=2 thermal=
+fast l0092_gal r0        11.04 real         6.08 user         1.80 sys power: 15W 39%; AC attached powermode=2 thermal=
+fastc l0092_gal r0        10.57 real         5.98 user         1.74 sys power: 94W 38%; AC attached powermode=2 thermal=
+fp32 pdl1_hbr35dm r0        30.53 real         6.42 user         1.59 sys power: 15W 38%; AC attached powermode=2 thermal=
+fast pdl1_hbr35dm r0        17.62 real         6.65 user         2.01 sys power: 94W 38%; AC attached powermode=2 thermal=
+fastc pdl1_hbr35dm r0        17.36 real         6.52 user         1.96 sys power: 15W 38%; AC attached powermode=2 thermal=
+fp32 l0092_gal r1        12.79 real         6.07 user         1.45 sys power: 15W 37%; AC attached powermode=2 thermal=
+fast l0092_gal r1        10.87 real         6.20 user         1.78 sys power: 94W 37%; AC attached powermode=2 thermal=
+fastc l0092_gal r1        10.74 real         6.15 user         1.75 sys power:  37%; discharging powermode=2 thermal=
+fp32 pdl1_hbr35dm r1        30.64 real         6.67 user         1.72 sys power: 15W 36%; AC attached powermode=2 thermal=
+fast pdl1_hbr35dm r1        17.52 real         6.54 user         1.98 sys power: 15W 36%; AC attached powermode=2 thermal=
+fastc pdl1_hbr35dm r1        17.40 real         6.51 user         2.00 sys power: 94W 35%; AC attached powermode=2 thermal=
+fp32 l0092_gal r2        12.73 real         6.06 user         1.42 sys power: 94W 35%; AC attached powermode=2 thermal=
+fast l0092_gal r2        10.91 real         6.29 user         1.74 sys power:  36%; discharging powermode=2 thermal=
+fastc l0092_gal r2        10.80 real         6.17 user         1.80 sys power: 94W 36%; AC attached powermode=2 thermal=
+fp32 pdl1_hbr35dm r2        30.63 real         6.64 user         1.70 sys power: 15W 35%; AC attached powermode=2 thermal=
+fast pdl1_hbr35dm r2        18.51 real         6.66 user         2.08 sys power: 15W 34%; AC attached powermode=2 thermal=
+fastc pdl1_hbr35dm r2        18.24 real         6.61 user         2.00 sys power: 15W 35%; AC attached powermode=2 thermal=

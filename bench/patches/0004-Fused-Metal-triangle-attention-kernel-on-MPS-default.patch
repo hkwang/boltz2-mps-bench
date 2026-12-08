@@ -1,0 +1,690 @@
+From 53851000afabfeb8650d1c0f24adfe65e696757c Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Sun, 6 Dec 2026 10:24:03 -0800
+Subject: [PATCH 04/36] Fused Metal triangle-attention kernel on MPS (default
+ on)
+
+Flash-style kernel via torch.mps.compile_shader: streams 16-key blocks with
+online softmax and fp32 accumulation, reads the transposed q/k/v views and
+the broadcast triangle/mask biases directly, never materializes J x J scores.
+~6x faster than the PyTorch path at N=273 (2.9 vs 17.7 ms), matching it to
+~1e-6. Registered as a torch.library custom op so compiled graphs call it.
+BOLTZ_MPS_TRIATTN_KERNEL=0 restores the PyTorch path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../layers/triangular_attention/mps_kernel.py | 441 ++++++++++++++++++
+ .../layers/triangular_attention/primitives.py |   9 +-
+ tests/model/layers/test_mps_tri_attention.py  | 185 ++++++++
+ 3 files changed, 634 insertions(+), 1 deletion(-)
+ create mode 100644 src/boltz/model/layers/triangular_attention/mps_kernel.py
+ create mode 100644 tests/model/layers/test_mps_tri_attention.py
+
+diff --git a/src/boltz/model/layers/triangular_attention/mps_kernel.py b/src/boltz/model/layers/triangular_attention/mps_kernel.py
+new file mode 100644
+index 0000000..07e01ae
+--- /dev/null
++++ b/src/boltz/model/layers/triangular_attention/mps_kernel.py
+@@ -0,0 +1,441 @@
++"""Fused triangle attention for Apple-Silicon GPUs (MPS), via torch.mps.compile_shader.
++
++Drop-in for boltz.model.layers.triangular_attention.primitives._attention(q, k, v, [mask_bias, tri_bias])
++on MPS. Enabled by default on MPS (it matches the PyTorch path to ~1e-7 in fp32);
++set BOLTZ_MPS_TRIATTN_KERNEL=0 to use the PyTorch path instead.
++
++    out[b,i,h,q,:] = softmax_k( (q.k + mask_bias[b,i,0,0,k]) + tri_bias[b,0,h,q,k] ) @ v
++
++Design (see experiments/ for the variants that lost):
++  * grid = (ceil(J / BQ) query blocks, I*H, B); one threadgroup = NSG simdgroups, each simdgroup owns
++    8 query rows (BQ = 8*NSG; default NSG=4 -> 32 queries, 128 threads).
++  * Q tile staged once through threadgroup memory into 4 simdgroup 8x8 fragments (D=32).
++  * Keys streamed in blocks of BK=16: K (stored transposed, [d][key]) and V ([key][d]) tiles in
++    threadgroup memory, filled with 16-byte vector loads straight from the strided (non-contiguous)
++    [B,I,H,J,D] views. The next block's K/V, tri-bias and mask values are prefetched into registers
++    before the current block is computed (software pipelining).
++  * S = Q K^T and O += P V with simdgroup_multiply_accumulate (fp32 accumulators). Online softmax on the
++    fragments directly (lane layout of simdgroup_matrix::thread_elements(), row reductions via two
++    simd_shuffle_xor), exp2 with log2(e) folded into the biases.
++  * Biases: a tiny prep kernel writes tri_bias as fp32 [B,H,J,Jp] and mask_bias as fp32 [B,I,Jp]
++    (padded key stride, pre-multiplied by log2 e). tri_bias is shared by every i so it stays
++    cache-resident; each lane reads its two adjacent scores' bias values with one 8-byte load.
++  * Output written directly in [B,I,J,H,D] memory order and returned as a [B,I,H,J,D] view (exactly what
++    Attention.forward does next: o.transpose(-2,-3)); pass out_layout="hj" for a contiguous result.
++  * Inputs fp32 / fp16 / bf16; for half types the matrix ops run in the input type, softmax statistics
++    and all accumulation are fp32.
++"""
++from __future__ import annotations
++
++import os
++
++import torch
++
++D_HEAD = 32
++_LOG2E = 1.4426950408889634
++
++_SRC = r"""
++#include <metal_stdlib>
++#include <metal_simdgroup_matrix>
++using namespace metal;
++
++#define NEG_BIG (-1.0e30f)
++
++// ---------------------------------------------------------------------------------------------
++// Bias prep: out[((b*H2 + h)*R + r)*Jp + c] = c < J ? scale * src[b*sb + h*sh + r*sr + c*sc] : 0
++// params: 0 J, 1 Jp, 2 H2, 3 R, 4 sb, 5 sh, 6 sr, 7 sc
++// ---------------------------------------------------------------------------------------------
++template <typename T>
++kernel void bias_prep(device const T* src [[buffer(0)]],
++                      device float* dst [[buffer(1)]],
++                      constant long* P [[buffer(2)]],
++                      constant float& scale [[buffer(3)]],
++                      uint3 gid [[thread_position_in_grid]])
++{
++    const int J = (int)P[0], Jp = (int)P[1], H2 = (int)P[2], R = (int)P[3];
++    const int c = gid.x, r = gid.y;
++    if (c >= Jp || r >= H2 * R) return;
++    const int h = r / R, rr = r - h * R;
++    const long b = gid.z;
++    float x = 0.0f;
++    if (c < J) x = scale * float(src[b * P[4] + h * P[5] + rr * P[6] + c * P[7]]);
++    dst[((b * H2 + h) * R + rr) * (long)Jp + c] = x;
++}
++template [[host_name("bias_prep_f32")]] kernel void bias_prep<float>(device const float*, device float*, constant long*, constant float&, uint3);
++template [[host_name("bias_prep_f16")]] kernel void bias_prep<half>(device const half*, device float*, constant long*, constant float&, uint3);
++template [[host_name("bias_prep_bf16")]] kernel void bias_prep<bfloat>(device const bfloat*, device float*, constant long*, constant float&, uint3);
++
++// ---------------------------------------------------------------------------------------------
++// Main kernel.
++// P (int64): 0 J, 1 H, 2 TJ (padded key stride of tri/mask), 3 I,
++//            4..7 q strides (b,i,h,j), 8..11 k, 12..15 v, 16..19 out   [unit stride on d]
++// tb: fp32 [B,H,J,TJ] (x log2 e), mb: fp32 [B,I,TJ] (x log2 e)
++// ---------------------------------------------------------------------------------------------
++template <typename T, typename MT, int NSG, int BK, bool DB>
++kernel void tri_attn(
++    device const T* q [[buffer(0)]],
++    device const T* k [[buffer(1)]],
++    device const T* v [[buffer(2)]],
++    device const float* mb [[buffer(3)]],
++    device const float* tb [[buffer(4)]],
++    device T* out [[buffer(5)]],
++    constant long* P [[buffer(6)]],
++    uint3 tgp [[threadgroup_position_in_grid]],
++    ushort sg [[simdgroup_index_in_threadgroup]],
++    ushort lane [[thread_index_in_simdgroup]],
++    ushort tid [[thread_index_in_threadgroup]])
++{
++    constexpr float LOG2E = 1.4426950408889634f;
++    constexpr int D = 32;
++    constexpr int NT = NSG * 32;
++    constexpr int BQ = NSG * 8;
++    constexpr int PAD = 16 / sizeof(MT);
++    constexpr int LD = D + PAD;               // V tile  [key][d]
++    constexpr int LDT = BK + PAD;             // K tile  [d][key]  (transposed)
++    constexpr int NKT = BK / 8;
++    constexpr int KSZ = D * LDT;
++    constexpr int KVSZ = KSZ + BK * LD;
++    constexpr int NBUF = DB ? 2 : 1;
++    constexpr int SMEM = (BQ * LD > NBUF * KVSZ) ? BQ * LD : NBUF * KVSZ;
++    constexpr int NV4 = BK * D / 4;           // 4-vectors per K (or V) tile
++    constexpr int NPT = (NV4 + NT - 1) / NT;  // 4-vectors per thread per tile
++
++    threadgroup MT smem[SMEM];
++
++    const int J = (int)P[0];
++    const int H = (int)P[1];
++    const int TJ = (int)P[2];
++    const int I = (int)P[3];
++    const int ih = tgp.y;
++    const int i = ih / H;
++    const int h = ih - i * H;
++    const int b = tgp.z;
++    const int q0 = tgp.x * BQ;
++    const int r0 = q0 + sg * 8;               // first query row of this simdgroup
++
++    device const T* qp = q + b * P[4] + i * P[5] + h * P[6];
++    device const T* kp = k + b * P[8] + i * P[9] + h * P[10];
++    device const T* vp = v + b * P[12] + i * P[13] + h * P[14];
++    device T* op = out + b * P[16] + i * P[17] + h * P[18];
++    device const float* mp = mb + ((long)b * I + i) * TJ;
++    device const float* tp = tb + ((long)b * H + h) * (long)J * TJ;
++    const int sqj = (int)P[7], skj = (int)P[11], svj = (int)P[15], soj = (int)P[19];
++
++    // ---- Q tile -> fragments (rows past J are clamped; their results are never stored) ----
++    for (int e = tid; e < BQ * D / 4; e += NT) {
++        int r = e / (D / 4), c = (e % (D / 4)) * 4;
++        int qr = min(q0 + r, J - 1);
++        vec<T, 4> x = *(device const vec<T, 4>*)(qp + qr * sqj + c);
++#pragma unroll
++        for (int u = 0; u < 4; ++u) smem[r * LD + c + u] = MT(x[u]);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // simdgroup 8x8 fragment layout: lane holds elements (fm, fn) and (fm, fn+1)
++    const short qid = lane / 4;
++    const short fm = (qid & 4) + ((lane / 2) % 4);
++    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
++
++    simdgroup_matrix<MT, 8, 8> Qf[4];
++    simdgroup_float8x8 O[4];
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        simdgroup_load(Qf[c], smem + (sg * 8) * LD + c * 8, LD);
++        O[c] = simdgroup_float8x8(0.0f);
++    }
++    float m_i = NEG_BIG, l_i = 0.0f;
++    const int row = r0 + fm;
++    device const float* trow = tp + min(row, J - 1) * TJ + fn;
++
++    // ---- register prefetch of the next key block ----
++    vec<T, 4> xk[NPT], xv[NPT];
++    float2 tv[NKT], mc[NKT];
++    auto fetch = [&](int kb) {
++#pragma unroll
++        for (int n = 0; n < NPT; ++n) {
++            int e = tid + n * NT;
++            if (NV4 % NT == 0 || e < NV4) {
++                int r = e / (D / 4), c = (e % (D / 4)) * 4;
++                int kr = min(kb + r, J - 1);       // clamped keys get score NEG_BIG below
++                xk[n] = *(device const vec<T, 4>*)(kp + kr * skj + c);
++                xv[n] = *(device const vec<T, 4>*)(vp + kr * svj + c);
++            }
++        }
++#pragma unroll
++        for (int kt = 0; kt < NKT; ++kt) {
++            tv[kt] = *(device const float2*)(trow + kb + kt * 8);
++            mc[kt] = *(device const float2*)(mp + kb + kt * 8 + fn);
++        }
++    };
++    auto stash = [&](threadgroup MT* buf) {
++        threadgroup MT* Ks = buf;
++        threadgroup MT* Vs = buf + KSZ;
++#pragma unroll
++        for (int n = 0; n < NPT; ++n) {
++            int e = tid + n * NT;
++            if (NV4 % NT == 0 || e < NV4) {
++                int r = e / (D / 4), c = (e % (D / 4)) * 4;
++#pragma unroll
++                for (int u = 0; u < 4; ++u) {
++                    Ks[(c + u) * LDT + r] = MT(xk[n][u]);
++                    Vs[r * LD + c + u] = MT(xv[n][u]);
++                }
++            }
++        }
++    };
++
++    fetch(0);
++    threadgroup_barrier(mem_flags::mem_threadgroup);   // Q staging area is reused for K/V
++    stash(smem);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    int it = 0;
++    for (int k0 = 0; k0 < J; k0 += BK, ++it) {
++        threadgroup MT* buf = smem + (DB ? (it & 1) * KVSZ : 0);
++        threadgroup MT* Ks = buf;
++        threadgroup MT* Vs = buf + KSZ;
++        const bool full = (k0 + BK) <= J;
++        float2 tcur[NKT], mcur[NKT];
++#pragma unroll
++        for (int kt = 0; kt < NKT; ++kt) { tcur[kt] = tv[kt]; mcur[kt] = mc[kt]; }
++        const bool more = (k0 + BK) < J;
++        if (more) fetch(k0 + BK);
++
++        {   // (skipping idle simdgroups / tail tiles with branches measured slower; not done)
++            simdgroup_float8x8 S[NKT];
++#pragma unroll
++            for (int kt = 0; kt < NKT; ++kt) {
++                S[kt] = simdgroup_float8x8(0.0f);
++                {
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        simdgroup_matrix<MT, 8, 8> Kt;
++                        simdgroup_load(Kt, Ks + c * 8 * LDT + kt * 8, LDT);
++                        simdgroup_multiply_accumulate(S[kt], Qf[c], Kt, S[kt]);
++                    }
++                }
++            }
++            float rmax = NEG_BIG;
++#pragma unroll
++            for (int kt = 0; kt < NKT; ++kt) {
++                thread auto& e = S[kt].thread_elements();
++#pragma unroll
++                for (int jj = 0; jj < 2; ++jj) {
++                    // log2(e) * ((qk + mask) + tri), with the biases pre-scaled by log2(e)
++                    float s = fma(e[jj], LOG2E, mcur[kt][jj]) + tcur[kt][jj];
++                    if (!full && (k0 + kt * 8 + fn + jj) >= J) s = NEG_BIG;
++                    e[jj] = s;
++                    rmax = max(rmax, s);
++                }
++            }
++            rmax = max(rmax, simd_shuffle_xor(rmax, 1));
++            rmax = max(rmax, simd_shuffle_xor(rmax, 8));
++            const float m_new = max(m_i, rmax);
++            const float fac = exp2(m_i - m_new);
++            float rsum = 0.0f;
++            simdgroup_matrix<MT, 8, 8> Pm[NKT];
++#pragma unroll
++            for (int kt = 0; kt < NKT; ++kt) {
++                thread auto& e = S[kt].thread_elements();
++                thread auto& pe = Pm[kt].thread_elements();
++#pragma unroll
++                for (int jj = 0; jj < 2; ++jj) {
++                    float p = exp2(e[jj] - m_new);
++                    rsum += p;
++                    pe[jj] = MT(p);
++                }
++            }
++            rsum += simd_shuffle_xor(rsum, 1);
++            rsum += simd_shuffle_xor(rsum, 8);
++            l_i = l_i * fac + rsum;
++            m_i = m_new;
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                thread auto& oe = O[c].thread_elements();
++                oe[0] *= fac;
++                oe[1] *= fac;
++            }
++#pragma unroll
++            for (int kt = 0; kt < NKT; ++kt) {
++                {
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        simdgroup_matrix<MT, 8, 8> Vt;
++                        simdgroup_load(Vt, Vs + kt * 8 * LD + c * 8, LD);
++                        simdgroup_multiply_accumulate(O[c], Pm[kt], Vt, O[c]);
++                    }
++                }
++            }
++        }
++        if (DB) {
++            if (more) stash(smem + ((it + 1) & 1) * KVSZ);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        } else {
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (more) {
++                stash(smem);
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++            }
++        }
++    }
++
++    if (row < J) {
++        const float inv = 1.0f / l_i;
++        device T* orow = op + row * soj + fn;
++#pragma unroll
++        for (int c = 0; c < 4; ++c) {
++            thread auto& oe = O[c].thread_elements();
++            *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(oe[0] * inv), T(oe[1] * inv));
++        }
++    }
++}
++
++#define INST(TN, T, MTN, MT, NSG, BK, DB) \
++template [[host_name("tri_attn_" TN "_" MTN "_" #NSG "_" #BK "_" #DB)]] \
++kernel void tri_attn<T, MT, NSG, BK, DB>( \
++    device const T*, device const T*, device const T*, device const float*, device const float*, \
++    device T*, constant long*, uint3, ushort, ushort, ushort);
++
++#define INST_CFGS(TN, T, MTN, MT) \
++INST(TN, T, MTN, MT, 4, 16, 0) \
++INST(TN, T, MTN, MT, 4, 16, 1) \
++INST(TN, T, MTN, MT, 2, 16, 0) \
++INST(TN, T, MTN, MT, 8, 16, 0) \
++INST(TN, T, MTN, MT, 4, 8, 0) \
++INST(TN, T, MTN, MT, 4, 32, 0)
++
++INST_CFGS("f32", float, "f32", float)
++INST_CFGS("bf16", bfloat, "bf16", bfloat)
++INST_CFGS("f16", half, "f16", half)
++INST("bf16", bfloat, "f32", float, 4, 16, 0)
++INST("f16", half, "f32", float, 4, 16, 0)
++"""
++
++_LIB = None
++
++
++def _lib():
++    global _LIB
++    if _LIB is None:
++        _LIB = torch.mps.compile_shader(_SRC)
++    return _LIB
++
++
++_DT = {torch.float32: "f32", torch.bfloat16: "bf16", torch.float16: "f16"}
++
++# (matrix dtype, simdgroups per threadgroup, key block, double-buffer)
++DEFAULT_CFG = {
++    torch.float32: ("f32", 4, 16, 0),
++    torch.bfloat16: ("bf16", 4, 16, 0),
++    torch.float16: ("f16", 4, 16, 0),
++}
++
++
++def _qkv_ok(t):
++    # unit stride on D and 16-byte aligned rows (the kernel uses 4-wide vector loads)
++    st = t.stride()
++    return st[-1] == 1 and all(s % 4 == 0 for s in st[:-1]) and t.storage_offset() % 4 == 0
++
++
++def _prep_bias(src, B, H2, R, J, Jp, strides, device):
++    """fp32 [B, H2, R, Jp] = log2(e) * src (strided view), zero padded on the key axis."""
++    if src.dtype not in _DT:
++        src = src.float()
++    dst = torch.empty((B, H2, R, Jp), device=device, dtype=torch.float32)
++    P = [J, Jp, H2, R] + list(strides)
++    getattr(_lib(), f"bias_prep_{_DT[src.dtype]}")(
++        src, dst, P, _LOG2E, threads=(Jp, H2 * R, B), group_size=(min(Jp, 256), 1, 1)
++    )
++    return dst
++
++
++def tri_attention_fused(q, k, v, mask_bias, tri_bias, cfg=None, out_layout="jh"):
++    """Drop-in for _attention(q, k, v, [mask_bias, tri_bias]).
++
++    q, k, v  : [B, I, H, J, D] with D == 32; any strides with unit stride on D (otherwise copied).
++    mask_bias: broadcastable to [B, I, 1, 1, J]   (e.g. 1e9 * (mask - 1))
++    tri_bias : broadcastable to [B, 1, H, J, J]
++    Returns [B, I, H, J, D] in q.dtype (fp32 / fp16 / bf16; softmax and accumulation in fp32).
++
++    out_layout="jh" (default) returns a [B,I,H,J,D] *view* of a contiguous [B,I,J,H,D] buffer (what
++    Attention.forward wants next); out_layout="hj" returns a contiguous [B,I,H,J,D] tensor.
++    """
++    B, I, H, J, D = q.shape
++    if D != D_HEAD:
++        raise ValueError(f"kernel is specialised for head dim {D_HEAD}, got {D}")
++    if q.device.type != "mps":
++        raise ValueError("tri_attention_fused needs MPS tensors")
++    dt = q.dtype
++    if dt not in _DT:
++        raise TypeError(f"unsupported dtype {dt}")
++    mt, nsg, bk, db = cfg or DEFAULT_CFG[dt]
++    q, k, v = (t if (t.dtype == dt and _qkv_ok(t)) else t.to(dt).contiguous() for t in (q, k, v))
++
++    Jp = (J + bk - 1) // bk * bk
++    tbx = tri_bias.expand(B, 1, H, J, J)
++    tb = _prep_bias(tbx, B, H, J, J, Jp, (tbx.stride(0), tbx.stride(2), tbx.stride(3), tbx.stride(4)), q.device)
++    mbx = mask_bias.expand(B, I, 1, 1, J)
++    mb = _prep_bias(mbx, B, 1, I, J, Jp, (mbx.stride(0), 0, mbx.stride(1), mbx.stride(4)), q.device)
++
++    if out_layout == "jh":
++        out = torch.empty((B, I, J, H, D), device=q.device, dtype=dt).transpose(-2, -3)
++    elif out_layout == "hj":
++        out = torch.empty((B, I, H, J, D), device=q.device, dtype=dt)
++    else:
++        raise ValueError(out_layout)
++    s4 = lambda t: list(t.stride()[:4])
++    P = [J, H, Jp, I] + s4(q) + s4(k) + s4(v) + s4(out)
++    bq = nsg * 8
++    nqb = (J + bq - 1) // bq
++    fn = getattr(_lib(), f"tri_attn_{_DT[dt]}_{mt}_{nsg}_{bk}_{int(db)}")
++    fn(q, k, v, mb, tb, out, P, threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
++    return out
++
++
++ENV_VAR = "BOLTZ_MPS_TRIATTN_KERNEL"
++
++
++def as_kernel_args(query, key, value, biases):  # noqa: ANN001, ANN201
++    """(q, k, v, mask_bias, tri_bias) in the kernel's 5-D form, or None if unsupported.
++
++    The chunked triangle-attention path flattens the batch dims, so q/k/v may be
++    [B*I, H, J, D] with mask_bias [B*I, 1, 1, J] and a tri_bias [B*I, H, J, J]
++    that is broadcast (stride 0) over the flattened dim.
++    """
++    if os.environ.get(ENV_VAR, "1").strip().lower() in ("0", "off", "false"):
++        return None
++    if (
++        query.device.type != "mps"
++        or len(biases) != 2
++        or query.shape[-1] != D_HEAD
++        or query.dtype not in _DT
++    ):
++        return None
++    mask_bias, tri_bias = biases
++    if query.dim() == 5:
++        return query, key, value, mask_bias, tri_bias
++    if query.dim() != 4 or mask_bias.dim() != 4 or tri_bias.dim() != 4:
++        return None
++    if tri_bias.shape[0] != 1 and tri_bias.stride(0) != 0:
++        return None  # tri_bias differs along the flattened dim
++    return (
++        query.unsqueeze(0),
++        key.unsqueeze(0),
++        value.unsqueeze(0),
++        mask_bias.unsqueeze(0),
++        tri_bias[:1].unsqueeze(0),
++    )
++
++
++# Opaque to torch.compile: the compiled pairformer graph calls the kernel as one op.
++@torch.library.custom_op("boltz::mps_tri_attention", mutates_args=())
++def mps_tri_attention(
++    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask_bias: torch.Tensor, tri_bias: torch.Tensor
++) -> torch.Tensor:
++    return tri_attention_fused(q, k, v, mask_bias, tri_bias)
++
++
++@mps_tri_attention.register_fake
++def _(q, k, v, mask_bias, tri_bias):  # noqa: ANN001, ANN202
++    B, I, H, J, D = q.shape
++    return q.new_empty((B, I, J, H, D)).transpose(-2, -3)
+diff --git a/src/boltz/model/layers/triangular_attention/primitives.py b/src/boltz/model/layers/triangular_attention/primitives.py
+index 91ce019..a266e8f 100644
+--- a/src/boltz/model/layers/triangular_attention/primitives.py
++++ b/src/boltz/model/layers/triangular_attention/primitives.py
+@@ -23,6 +23,7 @@ from einops import rearrange
+ from torch import nn
+ 
+ from boltz.model.layers import flashpairformer, initialize
++from boltz.model.layers.triangular_attention import mps_kernel
+ from boltz.model.layers.triangular_attention.utils import (
+     flatten_final_dims,
+     permute_final_dims,
+@@ -451,7 +452,13 @@ class Attention(nn.Module):
+                 # or by the fallback branch above), so pass scale=1.0 in SDPA.
+                 o = _attention_sdpa(q, k, v, biases)
+             else:
+-                o = _attention(q, k, v, biases)
++                kargs = mps_kernel.as_kernel_args(q, k, v, biases)
++                if kargs is not None:
++                    o = mps_kernel.mps_tri_attention(*kargs)
++                    if q.dim() == 4:
++                        o = o.squeeze(0)
++                else:
++                    o = _attention(q, k, v, biases)
+ 
+         o = o.transpose(-2, -3)
+ 
+diff --git a/tests/model/layers/test_mps_tri_attention.py b/tests/model/layers/test_mps_tri_attention.py
+new file mode 100644
+index 0000000..2fe5501
+--- /dev/null
++++ b/tests/model/layers/test_mps_tri_attention.py
+@@ -0,0 +1,185 @@
++"""Correctness of tri_attention_fused against boltz's reference _attention.
++
++Run:  /Users/hwang/Documents/UCSF/kernels/env/bin/python /Users/hwang/Documents/UCSF/kernels/bench/kernels/test_tri_attn_metal.py
++(or with pytest). Exits non-zero on failure.
++
++Inputs are built exactly like TriangleAttention.forward / Attention._prep_qkv build them:
++  q, k, v   : [B, I, J, H, D] -> .transpose(-2, -3)  (non-contiguous views), q *= 1/sqrt(D)
++  tri_bias  : permute_final_dims(linear(x), (2, 0, 1)).unsqueeze(-4)  (non-contiguous [B,1,H,J,J])
++  mask_bias : 1e9 * (mask - 1)[..., :, None, None, :]
++q.k ~ N(0, 1), tri_bias ~ N(0, 2^2), v ~ N(0, 1).
++Mask cases:
++  pad      : last p tokens are padding (pair mask = tok[i] * tok[j]) -> fully-masked i rows + masked keys
++  block    : pad + a whole run of keys (spanning several key tiles) masked for every i
++  firstblk : keys 0..39 masked (online softmax starts on all -1e9 blocks), plus pad
++  ending   : 'ending node' layout (x and mask transposed before the call), pad mask
++fp32: kernel(fp32) vs reference _attention(fp32).
++bf16: kernel(bf16) vs reference _attention in fp32 on the same bf16-rounded inputs ("exact" answer);
++      the stock bf16 path (_attention on bf16 tensors) vs the same answer is reported for scale.
++"""
++from __future__ import annotations
++
++import math
++import os
++import sys
++
++import torch
++
++import pytest
++
++if not torch.backends.mps.is_available():
++    pytest.skip("requires Apple Silicon with MPS", allow_module_level=True)
++
++from boltz.model.layers.triangular_attention.mps_kernel import tri_attention_fused  # noqa: E402
++
++from boltz.model.layers.triangular_attention.primitives import _attention  # noqa: E402
++
++DEV = "mps"
++H, D = 4, 32
++NS = [37, 135, 273, 384, 517]
++INF = 1e9
++
++# tolerances (max abs error; outputs are O(1))
++TOL = {torch.float32: 2e-5, torch.bfloat16: 6e-2}
++
++
++def make_inputs(N, case, seed=0, B=1):
++    g = torch.Generator(device="cpu").manual_seed(seed)
++    rn = lambda *s: torch.randn(*s, generator=g).to(DEV)
++    q = rn(B, N, N, H, D)
++    k = rn(B, N, N, H, D)
++    v = rn(B, N, N, H, D)
++    tri_lin = 2.0 * rn(B, N, N, H)  # the output of TriangleAttention.linear, [B, I, J, H]
++
++    tok = torch.ones(B, N, device=DEV)
++    p = max(1, N // 12)
++    tok[:, -p:] = 0
++    mask = tok[:, :, None] * tok[:, None, :]  # [B, I, J]
++    if case == "block":
++        mask[:, :, N // 4 : N // 4 + 40] = 0
++    elif case == "firstblk":
++        mask[:, :, :40] = 0
++    if case == "ending":
++        # TriangleAttention with starting=False transposes x and mask before everything
++        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
++        tri_lin = tri_lin.transpose(1, 2)
++        mask = mask.transpose(-1, -2)
++
++    q = q.transpose(-2, -3) / math.sqrt(D)  # [B, I, H, J, D] view
++    k = k.transpose(-2, -3)
++    v = v.transpose(-2, -3)
++    tri_bias = tri_lin.permute(0, 3, 1, 2).unsqueeze(-4)  # [B, 1, H, J, J] view
++    mask_bias = (INF * (mask - 1))[..., :, None, None, :]  # [B, I, 1, 1, J]
++    return q, k, v, mask_bias, tri_bias
++
++
++def errs(o, r):
++    o = o.float()
++    r = r.float()
++    d = (o - r).abs()
++    max_abs = d.max().item()
++    rel_max = max_abs / r.abs().max().item()
++    rel_fro = (d.norm() / r.norm()).item()
++    elem_rel = (d / r.abs().clamp_min(0.1)).max().item()
++    return max_abs, rel_max, rel_fro, elem_rel
++
++
++def run_case(N, case, dt):
++    q, k, v, mb, tb = make_inputs(N, case)
++    if dt == torch.float32:
++        ref = _attention(q, k, v, [mb, tb])
++        out = tri_attention_fused(q, k, v, mb, tb)
++        stock = None
++    else:
++        qh, kh, vh, mbh, tbh = (t.to(dt) for t in (q, k, v, mb, tb))
++        ref = _attention(qh.float(), kh.float(), vh.float(), [mbh.float(), tbh.float()])
++        out = tri_attention_fused(qh, kh, vh, mbh, tbh)
++        stock = _attention(qh, kh, vh, [mbh, tbh])
++    torch.mps.synchronize()
++    assert out.shape == ref.shape and out.dtype == dt
++    e = errs(out, ref)
++    # error restricted to fully masked (padding) i rows, where the softmax degenerates
++    p = max(1, N // 12)
++    if case == "ending":
++        e_pad = None
++    else:
++        e_pad = (out[:, -p:].float() - ref[:, -p:].float()).abs().max().item()
++    es = errs(stock, ref) if stock is not None else None
++    # contiguous-output variant gives the same numbers
++    if N == 135 and case == "pad":
++        out2 = tri_attention_fused(*(t.to(dt) for t in (q, k, v, mb, tb)), out_layout="hj")
++        assert out2.is_contiguous() and torch.equal(out2, out.contiguous())
++    return e, e_pad, es
++
++
++def main():
++    torch.manual_seed(0)
++    fails = []
++    print(f"{'N':>4} {'case':>8} {'dtype':>9} | {'max_abs':>9} {'max_abs/max|r|':>14} {'rel_fro':>9} "
++          f"{'elem_rel':>9} | {'pad_rows':>9} | stock-bf16 max_abs")
++    for dt in (torch.float32, torch.bfloat16):
++        for N in NS:
++            for case in ("pad", "block", "firstblk", "ending"):
++                (ma, rm, rf, er), ep, es = run_case(N, case, dt)
++                ok = ma <= TOL[dt] and math.isfinite(ma)
++                if not ok:
++                    fails.append((N, case, dt, ma))
++                eps = f"{ep:9.2e}" if ep is not None else f"{'-':>9}"
++                ess = f"{es[0]:9.2e}" if es is not None else "-"
++                print(f"{N:4d} {case:>8} {str(dt)[6:]:>9} | {ma:9.2e} {rm:14.2e} {rf:9.2e} {er:9.2e} | {eps} | {ess}"
++                      + ("" if ok else "   <-- FAIL"))
++    # fp32: who is closer to the truth? float64 CPU reference on a subset of (valid) i rows
++    print("\nfp32 vs float64 CPU reference (every 7th valid i row):")
++    for N in (273, 517):
++        q, k, v, mb, tb = make_inputs(N, "pad")
++        out = tri_attention_fused(q, k, v, mb, tb)
++        ref = _attention(q, k, v, [mb, tb])
++        idx = torch.arange(0, N - max(1, N // 12), 7)
++        sl = lambda t: t[:, idx].cpu().double()
++        r64 = _attention(sl(q), sl(k), sl(v), [sl(mb), tb.cpu().double()])
++        print(f"  N={N}: kernel max_abs {(sl(out) - r64).abs().max().item():.2e}   "
++              f"stock fp32 _attention max_abs {(sl(ref) - r64).abs().max().item():.2e}")
++    if fails:
++        print("FAILURES:", fails)
++        sys.exit(1)
++    print("all passed")
++
++
++def test_tri_attn_metal():
++    for dt in (torch.float32, torch.bfloat16):
++        for N in NS:
++            for case in ("pad", "block", "firstblk", "ending"):
++                (ma, *_), _, _ = run_case(N, case, dt)
++                assert ma <= TOL[dt], (N, case, dt, ma)
++
++
++if __name__ == "__main__":
++    main()
++
++
++@pytest.mark.parametrize("starting", [True, False])
++@pytest.mark.parametrize("n", [37, 200])
++def test_triangle_attention_module_dispatch(starting, n, monkeypatch):
++    """TriangleAttention with the Metal kernel matches the PyTorch path (chunked and unchunked)."""
++    from boltz.model.layers.triangular_attention.attention import (
++        TriangleAttentionEndingNode,
++        TriangleAttentionStartingNode,
++    )
++
++    torch.manual_seed(0)
++    cls = TriangleAttentionStartingNode if starting else TriangleAttentionEndingNode
++    mod = cls(128, 32, 4, inf=1e9).to(DEV).eval()
++    with torch.no_grad():
++        for p in mod.parameters():
++            p.normal_(0, 0.1)
++    x = torch.randn(1, n, n, 128, device=DEV)
++    tok = torch.ones(1, n, device=DEV)
++    tok[:, -3:] = 0
++    mask = tok[:, :, None] * tok[:, None, :]
++    for chunk in (None, 512, 64):
++        with torch.no_grad():
++            monkeypatch.setenv("BOLTZ_MPS_TRIATTN_KERNEL", "0")
++            ref = mod(x, mask=mask, chunk_size=chunk)
++            monkeypatch.setenv("BOLTZ_MPS_TRIATTN_KERNEL", "1")
++            out = mod(x, mask=mask, chunk_size=chunk)
++        torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
+-- 
+2.50.1 (Apple Git-155)
+

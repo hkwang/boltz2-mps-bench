@@ -1,0 +1,17 @@
+tri16 1RDV 0 12s {"target": "1RDV", "pred": "bench/results/acc/tri16/1RDV_s0/boltz_results_1RDV/predictions/1RDV/1RDV_model_0.cif", "n_ca": 52, "ca_rmsd": 0.4708345217713121, "lig_FE_rmsd": 0.19456431547485695, "lig_F
+tri16 1RDV 1 9s {"target": "1RDV", "pred": "bench/results/acc/tri16/1RDV_s1/boltz_results_1RDV/predictions/1RDV/1RDV_model_0.cif", "n_ca": 52, "ca_rmsd": 0.4423164533249551, "lig_FE_rmsd": 0.21103159920157774, "lig_F
+tri16 1RDV 2 9s {"target": "1RDV", "pred": "bench/results/acc/tri16/1RDV_s2/boltz_results_1RDV/predictions/1RDV/1RDV_model_0.cif", "n_ca": 52, "ca_rmsd": 0.4395476137522888, "lig_FE_rmsd": 0.2154985817665981, "lig_FE
+tri16 3K8Y 0 16s {"target": "3K8Y", "pred": "bench/results/acc/tri16/3K8Y_s0/boltz_results_3K8Y/predictions/3K8Y/3K8Y_model_0.cif", "n_ca": 166, "ca_rmsd": 0.2944232123065919, "lig_GNP_rmsd": 0.0943052952467903, "lig_
+tri16 3K8Y 1 14s {"target": "3K8Y", "pred": "bench/results/acc/tri16/3K8Y_s1/boltz_results_3K8Y/predictions/3K8Y/3K8Y_model_0.cif", "n_ca": 166, "ca_rmsd": 0.33265569416725704, "lig_GNP_rmsd": 0.0907507379924435, "lig
+tri16 3K8Y 2 15s {"target": "3K8Y", "pred": "bench/results/acc/tri16/3K8Y_s2/boltz_results_3K8Y/predictions/3K8Y/3K8Y_model_0.cif", "n_ca": 166, "ca_rmsd": 0.29677611506806517, "lig_GNP_rmsd": 0.08662472620918168, "li
+tri16 2FZI 0 23s {"target": "2FZI", "pred": "bench/results/acc/tri16/2FZI_s0/boltz_results_2FZI/predictions/2FZI/2FZI_model_0.cif", "n_ca": 206, "ca_rmsd": 0.38165976928483253, "lig_NDP_rmsd": 0.3457869782252824, "lig
+tri16 2FZI 1 20s {"target": "2FZI", "pred": "bench/results/acc/tri16/2FZI_s1/boltz_results_2FZI/predictions/2FZI/2FZI_model_0.cif", "n_ca": 206, "ca_rmsd": 0.4220381018476546, "lig_NDP_rmsd": 0.34390112830608494, "lig
+tri16 2FZI 2 19s {"target": "2FZI", "pred": "bench/results/acc/tri16/2FZI_s2/boltz_results_2FZI/predictions/2FZI/2FZI_model_0.cif", "n_ca": 206, "ca_rmsd": 0.40584002623026266, "lig_NDP_rmsd": 0.3479264207586231, "lig
+tri16 6F7R 0 31s {"target": "6F7R", "pred": "bench/results/acc/tri16/6F7R_s0/boltz_results_6F7R/predictions/6F7R/6F7R_model_0.cif", "n_ca": 316, "ca_rmsd": 0.2037600646989911, "lig_NAP_rmsd": 0.1161983902610555, "lig_
+tri16 6F7R 1 28s {"target": "6F7R", "pred": "bench/results/acc/tri16/6F7R_s1/boltz_results_6F7R/predictions/6F7R/6F7R_model_0.cif", "n_ca": 316, "ca_rmsd": 0.18107080272216844, "lig_NAP_rmsd": 0.10828201719583418, "li
+tri16 6F7R 2 29s {"target": "6F7R", "pred": "bench/results/acc/tri16/6F7R_s2/boltz_results_6F7R/predictions/6F7R/6F7R_model_0.cif", "n_ca": 316, "ca_rmsd": 0.20949826040197855, "lig_NAP_rmsd": 0.10907061622377681, "li
+tri16 5M13 0 57s {"target": "5M13", "pred": "bench/results/acc/tri16/5M13_s0/boltz_results_5M13/predictions/5M13/5M13_model_0.cif", "n_ca": 492, "ca_rmsd": 24.208413927960212, "chain0_ca_rmsd": 0.430220291581459, "cha
+tri16 5M13 1 51s {"target": "5M13", "pred": "bench/results/acc/tri16/5M13_s1/boltz_results_5M13/predictions/5M13/5M13_model_0.cif", "n_ca": 492, "ca_rmsd": 24.191794784874737, "chain0_ca_rmsd": 0.4759572451673607, "ch
+tri16 5M13 2 51s {"target": "5M13", "pred": "bench/results/acc/tri16/5M13_s2/boltz_results_5M13/predictions/5M13/5M13_model_0.cif", "n_ca": 492, "ca_rmsd": 24.129736998787397, "chain0_ca_rmsd": 0.4733550449433776, "ch
+bench/tools/acc_sweep.sh: line 30: syntax error near unexpected token `)'
+bench/tools/acc_sweep.sh: line 30: `c 200)"'

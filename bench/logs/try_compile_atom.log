@@ -1,0 +1,4 @@
+fused fp16 eager-rest: 19.8 ms
+{'single_conditioner': 1.18, 'atom_attention_encoder': 3.73, 'token_transformer': 13.89, 'atom_attention_decoder': 3.31}
+compile first call 4.0s
+fused fp16 + compiled enc/dec/cond: 18.4 ms  max|d| vs prev 6.02e-02

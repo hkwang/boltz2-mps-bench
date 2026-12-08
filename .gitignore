@@ -1,0 +1,13 @@
+# Local environment and build snapshots (recreate with the commands in README.md)
+/env/
+/snap_*/
+# boltz-community is its own git repo; its changes are in bench/patches/ and bench/mps-perf.patch
+/boltz-community/
+
+# Raw per-run outputs (structures, timings, Boltz logs). The numbers the report uses are in bench/report_data/.
+/bench/results/
+
+__pycache__/
+*.pyc
+.DS_Store
+.claude/settings.local.json

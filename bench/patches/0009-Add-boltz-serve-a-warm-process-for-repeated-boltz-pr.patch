@@ -1,0 +1,752 @@
+From 205c208c9f346067212588d0505b6ecf85d8fcc9 Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Sun, 6 Dec 2026 17:41:39 -0800
+Subject: [PATCH 09/36] Add `boltz serve`: a warm process for repeated `boltz
+ predict` calls
+
+`boltz serve` answers `boltz predict` requests over a Unix socket; the
+`boltz` console entry point (now boltz.serve:launch, stdlib-only until it
+dispatches) forwards `predict` to it when BOLTZ_SERVER names the socket.
+A warm request skips interpreter/library start-up, checkpoint loading,
+the host-to-GPU weight copy and first-call compilation.
+
+Outputs are bit-identical to a cold `boltz predict` with the same
+arguments (checked on l0092_gal for seeds 0 and 1 in any order):
+- the in-process model cache replays the CPU RNG states that model
+  construction leaves behind (and reloads once per unseen RNG state);
+- input processing runs in a fresh pre-spawned process per request,
+  because RDKit's ETKDG embedding (randomSeed=-1) draws from a
+  process-global RNG that otherwise differs on a second call
+  (a 7.3 A different l0092 prediction before this fix);
+- requests whose BOLTZ_*/PYTORCH_* environment differs from the server's
+  are refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pyproject.toml                   |   2 +-
+ src/boltz/main.py                | 185 ++++++++++++++++----
+ src/boltz/serve.py               | 290 +++++++++++++++++++++++++++++++
+ src/boltz/upstream/contract.json |   3 +-
+ tests/test_cli.py                |   2 +-
+ tests/test_serve.py              | 130 ++++++++++++++
+ 6 files changed, 578 insertions(+), 34 deletions(-)
+ create mode 100644 src/boltz/serve.py
+ create mode 100644 tests/test_serve.py
+
+diff --git a/pyproject.toml b/pyproject.toml
+index d9da6d2..637dccd 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -82,7 +82,7 @@ Changelog = "https://github.com/Novel-Therapeutics/boltz-community/releases"
+ Upstream = "https://github.com/jwohlwend/boltz"
+ 
+ [project.scripts]
+-boltz = "boltz.main:cli"
++boltz = "boltz.serve:launch"
+ boltz2-opt = "boltz2_opt.__main__:main"
+ boltz-fix-macos-libomp = "boltz.scripts.fix_macos_libomp:main"
+ 
+diff --git a/src/boltz/main.py b/src/boltz/main.py
+index aa6ba50..5b0501b 100644
+--- a/src/boltz/main.py
++++ b/src/boltz/main.py
+@@ -959,6 +959,18 @@ def process_input(  # noqa: C901, PLR0912, PLR0915, D103
+ 
+ 
+ @rank_zero_only
++def _process_sequentially(process, data: list) -> list:  # noqa: ANN001
++    from tqdm import tqdm
++
++    return [process(path) for path in tqdm(data)]
++
++
++# Set by `boltz serve`: runs _process_sequentially for one request in a fresh
++# process, because RDKit conformer generation draws from a process-global RNG
++# that only a fresh process starts in the same state as a cold CLI run.
++_INPUT_RUNNER = None
++
++
+ def process_inputs(
+     data: list[Path],
+     out_dir: Path,
+@@ -1103,9 +1115,7 @@ def process_inputs(
+         with Pool(preprocessing_threads) as pool:
+             errors = list(tqdm(pool.imap(process_input_partial, data), total=len(data)))
+     else:
+-        errors = []
+-        for path in tqdm(data):
+-            errors.append(process_input_partial(path))
++        errors = (_INPUT_RUNNER or _process_sequentially)(process_input_partial, data)
+ 
+     # Report failures
+     failures = [e for e in errors if e is not None]
+@@ -1155,6 +1165,88 @@ def _records_with_stereocenters(processed: "BoltzProcessedInput") -> list[str]:
+     return flagged
+ 
+ 
++# In-process model cache, enabled only by `boltz serve` (a cold CLI run never
++# reuses a model). Maps a load key to [model, {RNG states before: after}].
++_MODEL_CACHE: Optional[dict] = None
++_MODEL_CACHE_SIZE = 2  # structure and affinity models
++
++
++def enable_model_cache() -> None:
++    global _MODEL_CACHE  # noqa: PLW0603
++    if _MODEL_CACHE is None:
++        _MODEL_CACHE = {}
++
++
++def _rng_states() -> tuple:
++    import random
++
++    import numpy as np
++    import torch
++
++    return (random.getstate(), np.random.get_state(), torch.random.get_rng_state())
++
++
++def _rng_key(states: tuple) -> bytes:
++    py, (_, keys, pos, gauss, cached), cpu = states
++    return pickle.dumps((py, keys.tobytes(), pos, gauss, cached, cpu.numpy().tobytes()))
++
++
++def _set_rng_states(states: tuple) -> None:
++    import random
++
++    import numpy as np
++    import torch
++
++    random.setstate(states[0])
++    np.random.set_state(states[1])
++    torch.random.set_rng_state(states[2])
++
++
++def _load_model(model_cls, checkpoint: Path, **kwargs):  # noqa: ANN001, ANN202
++    """``model_cls.load_from_checkpoint`` with a strict load, optionally cached.
++
++    Building the model draws from the CPU RNGs (default layer initialization),
++    and later featurization depends on those streams. A cache hit therefore
++    replays the RNG states that the original load ended with, and is used only
++    when the RNG states before the load match a recorded load (as they do for
++    the same --seed); otherwise the model is loaded again.
++    """
++    from boltz.model.layers.initialize import skip_trunc_normal_init
++
++    def load():  # noqa: ANN202
++        with skip_trunc_normal_init():  # strict load overwrites every weight
++            return model_cls.load_from_checkpoint(checkpoint, strict=True, **kwargs)
++
++    if _MODEL_CACHE is None:
++        return load()
++    st = Path(checkpoint).stat()
++    key = (
++        f"{model_cls.__module__}.{model_cls.__qualname__}",
++        str(Path(checkpoint).resolve()),
++        st.st_size,
++        st.st_mtime_ns,
++        repr(sorted(kwargs.items())),
++    )
++    before = _rng_key(_rng_states())
++    entry = _MODEL_CACHE.get(key)
++    if entry is not None and before in entry[1]:
++        _set_rng_states(entry[1][before])
++        _MODEL_CACHE[key] = _MODEL_CACHE.pop(key)  # most recently used
++        return entry[0]
++    if entry is not None:
++        # Unseen RNG state (e.g. another --seed): load again only to advance
++        # the RNGs exactly as a cold run would, and keep the warm model.
++        load()
++        entry[1][before] = _rng_states()
++        _MODEL_CACHE[key] = _MODEL_CACHE.pop(key)
++        return entry[0]
++    model = load()
++    _MODEL_CACHE[key] = [model, {before: _rng_states()}]
++    while len(_MODEL_CACHE) > _MODEL_CACHE_SIZE:
++        _MODEL_CACHE.pop(next(iter(_MODEL_CACHE)))
++    return model
++
++
+ @functools.cache
+ def _keep_on_device_strategy():  # noqa: ANN202
+     """Single-device strategy class whose teardown leaves the model on the device.
+@@ -1505,7 +1597,6 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+         PredictionError,
+     )
+     from boltz.model.models.boltz1 import Boltz1
+-    from boltz.model.layers.initialize import skip_trunc_normal_init
+     from boltz.model.models.boltz2 import Boltz2
+ 
+     # PyTorch 2.6+ defaults torch.load to weights_only=True, which rejects
+@@ -1902,20 +1993,19 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             _validate_checkpoint_for_load(checkpoint, "Boltz-2 weights")
+         else:
+             _validate_checkpoint_for_load(checkpoint, "Boltz-1 weights")
+-        with skip_trunc_normal_init():  # strict load overwrites every weight
+-            model_module = model_cls.load_from_checkpoint(
+-                checkpoint,
+-                strict=True,
+-                predict_args=predict_args,
+-                map_location=map_location,
+-                diffusion_process_args=asdict(diffusion_params),
+-                ema=False,
+-                use_kernels=not no_kernels,
+-                use_flash_attn=flash_attn,
+-                pairformer_args=asdict(pairformer_args),
+-                msa_args=asdict(msa_args),
+-                steering_args=asdict(steering_args),
+-            )
++        model_module = _load_model(
++            model_cls,
++            checkpoint,
++            predict_args=predict_args,
++            map_location=map_location,
++            diffusion_process_args=asdict(diffusion_params),
++            ema=False,
++            use_kernels=not no_kernels,
++            use_flash_attn=flash_attn,
++            pairformer_args=asdict(pairformer_args),
++            msa_args=asdict(msa_args),
++            steering_args=asdict(steering_args),
++        )
+         model_module.eval()
+ 
+         # Compute structure predictions
+@@ -2019,19 +2109,18 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+         _validate_checkpoint_for_load(
+             affinity_checkpoint, "Boltz-2 affinity weights"
+         )
+-        with skip_trunc_normal_init():  # strict load overwrites every weight
+-            model_module = Boltz2.load_from_checkpoint(
+-                affinity_checkpoint,
+-                strict=True,
+-                predict_args=predict_affinity_args,
+-                map_location=map_location,
+-                diffusion_process_args=asdict(diffusion_params),
+-                ema=False,
+-                pairformer_args=asdict(pairformer_args),
+-                msa_args=asdict(msa_args),
+-                steering_args=asdict(steering_args),
+-                affinity_mw_correction=affinity_mw_correction,
+-            )
++        model_module = _load_model(
++            Boltz2,
++            affinity_checkpoint,
++            predict_args=predict_affinity_args,
++            map_location=map_location,
++            diffusion_process_args=asdict(diffusion_params),
++            ema=False,
++            pairformer_args=asdict(pairformer_args),
++            msa_args=asdict(msa_args),
++            steering_args=asdict(steering_args),
++            affinity_mw_correction=affinity_mw_correction,
++        )
+         model_module.eval()
+ 
+         trainer = create_trainer(pred_writer, len(manifest_filtered.records))
+@@ -2045,5 +2134,39 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             raise click.ClickException(str(error)) from error
+ 
+ 
++@cli.command()
++@click.option(
++    "--socket",
++    "socket_path",
++    type=click.Path(dir_okay=False, path_type=Path),
++    default=None,
++    help="Unix socket to listen on. Default: ~/.boltz/serve.sock",
++)
++@click.option(
++    "--warmup",
++    type=str,
++    default=None,
++    help=(
++        "Arguments of a `boltz predict` call to run once at start-up (for example "
++        "'predict in.yaml --accelerator mps --out_dir /tmp/warm'), so that the first "
++        "request is already warm."
++    ),
++)
++def serve(socket_path: Optional[Path], warmup: Optional[str]) -> None:
++    """Keep a warm process that runs `boltz predict` requests.
++
++    Set BOLTZ_SERVER to the socket path and `boltz predict ...` is sent to this
++    process, which keeps the model, compiled graphs and GPU kernels loaded
++    between requests. Results are identical to a cold `boltz predict` with the
++    same arguments. Start the server with the same BOLTZ_* / PYTORCH_*
++    environment variables that the requests use.
++    """
++    import shlex
++
++    from boltz import serve as server
++
++    server.serve(socket_path or server.default_socket(), shlex.split(warmup) if warmup else None)
++
++
+ if __name__ == "__main__":
+     cli()
+diff --git a/src/boltz/serve.py b/src/boltz/serve.py
+new file mode 100644
+index 0000000..e0545eb
+--- /dev/null
++++ b/src/boltz/serve.py
+@@ -0,0 +1,290 @@
++"""Warm ``boltz predict`` server: keep the model, compiled graphs and kernels resident.
++
++``boltz serve`` starts a process that answers ``boltz predict`` requests over a
++Unix socket. The ``boltz`` launcher forwards ``predict`` to it when the
++``BOLTZ_SERVER`` environment variable names that socket, so a warm request skips
++interpreter and library start-up, checkpoint loading, moving the weights to the
++GPU and first-call compilation. Requests run one at a time, in the client's
++working directory, and produce the same outputs as a cold ``boltz predict``
++with the same arguments (the server replays the CPU RNG advance of model
++construction, so seeded runs are bit-identical).
++
++The client side of this module imports only the standard library.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import signal
++import socket
++import struct
++import sys
++from pathlib import Path
++
++SERVER_ENV_VAR = "BOLTZ_SERVER"
++# Environment variables that change what a prediction computes. A request is
++# refused if these differ between the client and the server process.
++_ENV_PREFIXES = ("BOLTZ_", "PYTORCH_")
++# Set by libraries inside the process (Lightning sets the NVML check at import).
++_ENV_IGNORED = {SERVER_ENV_VAR, "PYTORCH_NVML_BASED_CUDA_CHECK"}
++
++_HEADER = struct.Struct("!cI")  # kind (b"O" stdout, b"E" stderr, b"X" exit code), length/code
++
++
++def default_socket() -> Path:
++    return Path.home() / ".boltz" / "serve.sock"
++
++
++def _model_env(env) -> dict[str, str]:  # noqa: ANN001
++    return {
++        k: v
++        for k, v in env.items()
++        if k.startswith(_ENV_PREFIXES) and k not in _ENV_IGNORED
++    }
++
++
++def _recv_exact(sock: socket.socket, n: int) -> bytes:
++    buf = bytearray()
++    while len(buf) < n:
++        chunk = sock.recv(n - len(buf))
++        if not chunk:
++            raise ConnectionError("boltz server closed the connection")
++        buf += chunk
++    return bytes(buf)
++
++
++# The server's settings, captured before heavy imports can modify os.environ.
++_STARTUP_ENV = _model_env(os.environ)
++
++# --------------------------------------------------------------------- client
++
++
++class ServerUnavailable(OSError):
++    """No server accepted the connection."""
++
++
++
++def request(argv: list[str], path: str | os.PathLike) -> int:
++    """Send ``boltz <argv>`` to the server at ``path``; relay its output; return its exit code."""
++    msg = {"argv": list(argv), "cwd": os.getcwd(), "env": _model_env(os.environ)}
++    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
++        try:
++            sock.connect(str(path))
++        except OSError as e:
++            raise ServerUnavailable(f"{path}: {e.strerror or e}") from e
++        sock.sendall(json.dumps(msg).encode() + b"\n")
++        while True:
++            kind, n = _HEADER.unpack(_recv_exact(sock, _HEADER.size))
++            if kind == b"X":
++                return n
++            data = _recv_exact(sock, n)
++            stream = sys.stdout if kind == b"O" else sys.stderr
++            stream.buffer.write(data)
++            stream.flush()
++
++
++def launch() -> None:
++    """Console entry point: forward ``predict`` to a warm server if one is configured."""
++    path = os.environ.get(SERVER_ENV_VAR)
++    if path and len(sys.argv) > 1 and sys.argv[1] == "predict":
++        try:
++            sys.exit(request(sys.argv[1:], path))
++        except ServerUnavailable as e:
++            print(
++                f"{SERVER_ENV_VAR}: no boltz server is listening at {e} "
++                "(start one with `boltz serve`, or unset the variable).",
++                file=sys.stderr,
++            )
++            sys.exit(1)
++    from boltz.main import cli
++
++    sys.exit(cli())
++
++
++# --------------------------------------------------------------------- server
++
++
++class _SocketStream:
++    """Text stream that forwards writes to the client as framed messages."""
++
++    def __init__(self, sock: socket.socket, kind: bytes) -> None:
++        self.sock, self.kind = sock, kind
++        self.broken = False
++
++    def write(self, text: str | bytes) -> int:
++        if text and not self.broken:
++            data = text if isinstance(text, bytes) else text.encode("utf-8", "replace")
++            try:
++                self.sock.sendall(_HEADER.pack(self.kind, len(data)) + data)
++            except OSError:
++                self.broken = True  # client went away; finish the job quietly
++        return len(text)
++
++    def flush(self) -> None:
++        pass
++
++    def isatty(self) -> bool:
++        return False
++
++    @property
++    def encoding(self) -> str:
++        return "utf-8"
++
++
++def _run_request(msg: dict, out, err) -> int:  # noqa: ANN001
++    import contextlib
++    import traceback
++
++    import click
++
++    from boltz.main import cli
++
++    mismatch = sorted(
++        set(_model_env(msg["env"]).items()) ^ set(_STARTUP_ENV.items())
++    )
++    if mismatch:
++        keys = sorted({k for k, _ in mismatch})
++        err.write(
++            "boltz server: this request's environment differs from the server's in "
++            f"{', '.join(keys)}; start a server with the same settings.\n"
++        )
++        return 2
++    cwd = os.getcwd()
++    try:
++        os.chdir(msg["cwd"])
++        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++            try:
++                cli.main(args=msg["argv"], prog_name="boltz", standalone_mode=False)
++            except click.exceptions.Exit as e:
++                return e.exit_code
++            except click.ClickException as e:
++                e.show(file=err)
++                return e.exit_code
++            except click.exceptions.Abort:
++                err.write("Aborted!\n")
++                return 1
++            except SystemExit as e:
++                return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
++            except Exception:  # noqa: BLE001
++                err.write(traceback.format_exc())
++                return 1
++        return 0
++    finally:
++        os.chdir(cwd)
++
++
++class _FreshProcessInputs:
++    """Run one request's input processing in a fresh spawned process.
++
++    The worker is started ahead of time (imports done) and replaced after every
++    request, so each request sees RDKit's start-up RNG state, as a cold CLI run
++    does. The Python, NumPy and CPU torch RNG states are carried into the worker
++    and back, and the worker's output is relayed to the request's streams.
++    """
++
++    def __init__(self) -> None:
++        import multiprocessing
++
++        self.pool = multiprocessing.get_context("spawn").Pool(
++            1, initializer=_input_worker_init, maxtasksperchild=1
++        )
++
++    def __call__(self, process, data: list) -> list:  # noqa: ANN001
++        from boltz import main as boltz_main
++
++        out, err, errors, states = self.pool.apply(
++            _input_worker_run, (process, data, boltz_main._rng_states())  # noqa: SLF001
++        )
++        sys.stdout.write(out)
++        sys.stderr.write(err)
++        boltz_main._set_rng_states(states)  # noqa: SLF001
++        return errors
++
++    def close(self) -> None:
++        self.pool.terminate()
++
++
++def _input_worker_init() -> None:
++    import boltz.main  # noqa: F401  (pay the imports before a request arrives)
++
++
++def _input_worker_run(process, data: list, states: tuple):  # noqa: ANN001, ANN202
++    import contextlib
++    import io
++
++    from boltz import main as boltz_main
++
++    boltz_main._set_rng_states(states)  # noqa: SLF001
++    out, err = io.StringIO(), io.StringIO()
++    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++        errors = boltz_main._process_sequentially(process, data)  # noqa: SLF001
++    return out.getvalue(), err.getvalue(), errors, boltz_main._rng_states()  # noqa: SLF001
++
++
++def serve(path: str | os.PathLike, warmup: list[str] | None = None) -> None:
++    """Answer ``boltz predict`` requests on a Unix socket until interrupted."""
++    from boltz import main as boltz_main
++
++    path = Path(path).expanduser()
++    path.parent.mkdir(parents=True, exist_ok=True)
++    if path.exists():
++        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++        try:
++            probe.connect(str(path))
++        except OSError:
++            path.unlink()  # stale socket from a previous server
++        else:
++            probe.close()
++            raise RuntimeError(f"a boltz server is already listening on {path}")
++
++    def stop(signum, frame):  # noqa: ANN001, ARG001
++        raise KeyboardInterrupt
++
++    signal.signal(signal.SIGTERM, stop)
++    boltz_main.enable_model_cache()
++    inputs = _FreshProcessInputs()
++    boltz_main._INPUT_RUNNER = inputs  # noqa: SLF001
++    server = None
++    try:
++        if warmup:
++            print(f"boltz server: warming up with `boltz {' '.join(warmup)}`", file=sys.stderr)
++            msg = {"argv": warmup, "cwd": os.getcwd(), "env": _STARTUP_ENV}
++            code = _run_request(msg, sys.stdout, sys.stderr)
++            if code:
++                raise RuntimeError(f"warm-up prediction failed with exit code {code}")
++        old_umask = os.umask(0o177)  # socket readable/writable by this user only
++        try:
++            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++            server.bind(str(path))
++        finally:
++            os.umask(old_umask)
++        server.listen(8)
++        print(f"boltz server: listening on {path} (set {SERVER_ENV_VAR}={path})", file=sys.stderr)
++        while True:
++            conn, _ = server.accept()
++            with conn:
++                try:
++                    line = bytearray()
++                    while not line.endswith(b"\n"):
++                        chunk = conn.recv(65536)
++                        if not chunk:
++                            raise ConnectionError("client closed before sending a request")
++                        line += chunk
++                    msg = json.loads(line)
++                except (ConnectionError, ValueError) as e:
++                    print(f"boltz server: bad request: {e}", file=sys.stderr)
++                    continue
++                code = _run_request(msg, _SocketStream(conn, b"O"), _SocketStream(conn, b"E"))
++                try:
++                    conn.sendall(_HEADER.pack(b"X", code & 0xFFFFFFFF))
++                except OSError:
++                    pass
++    except KeyboardInterrupt:
++        print("boltz server: stopped", file=sys.stderr)
++    finally:
++        if server is not None:
++            server.close()
++            path.unlink(missing_ok=True)
++        boltz_main._INPUT_RUNNER = None  # noqa: SLF001
++        inputs.close()
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index 75e02a0..8b2aa17 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -238,7 +238,7 @@
+     "data/write/pdb.py": "bf7f59ca039609db870048eb6f6ab3e99112a4680fc3d9592cedf7ac17f0e8d2",
+     "data/write/utils.py": "d8fcef78ce2a67b01a76bbb5433a22d83862b7fb382d7973e1c797a46262e32d",
+     "data/write/writer.py": "33e9c462e8f943830f2bc9a0f01ba8c08a50124dff3ebfbfd9a4035638e027ec",
+-    "main.py": "f5d3e0461692b6219f80ca31b0d9ca97f14f5025f4978db893528bfde53c2b82",
++    "main.py": "ee0af476a83017aab4ea11a8ae2d38c148c7c5afc5f227d327cb68ca6a329ec7",
+     "model/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/attention.py": "db5e82121daacd1865999aa8ce6357596454f24a76c8f82f090cf87274bdd3d1",
+@@ -299,6 +299,7 @@
+     "model/potentials/schedules.py": "3c4fe0ca97a122e8d3148dc7e5401b2ac1b112f3806a2e98351d719086e9534f",
+     "scripts/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "scripts/fix_macos_libomp.py": "16320ca6be6a6df00cb0ec656e27554cbe3d3ab227164f9a10b3e821f6930e40",
++    "serve.py": "375ffd2d596595b30723abd88cdaa366d1d403bc0bbc55a8984348da08c84366",
+     "upstream/__init__.py": "cb24737d484ed7e126729a82bd01f14b110a2f498dca8e8dfdeda1e9335be4f6",
+     "upstream/__main__.py": "ec428a0a4cb20dfff18d98989480f490e36bfe1fc1d74d002892c8c1281aa9a9",
+     "upstream/blackwell.py": "11cb1d6419ef0c13f3ca1ed057afeeea24b188695c75cbcfa69c239d4c669778",
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index c94e4b6..9b0431d 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -449,5 +449,5 @@ class TestAffinitySteering:
+ 
+         source = Path(main_module.__file__).read_text()
+         start = source.index("predict_affinity_args = {")
+-        end = source.index("Boltz2.load_from_checkpoint(", start)
++        end = source.index("_load_model(\n            Boltz2,", start)
+         assert "_affinity_steering_args(use_potentials)" in source[start:end]
+diff --git a/tests/test_serve.py b/tests/test_serve.py
+new file mode 100644
+index 0000000..fbf56ca
+--- /dev/null
++++ b/tests/test_serve.py
+@@ -0,0 +1,130 @@
++"""Warm `boltz serve` process: protocol, environment check and cold-run equivalence."""
++
++import os
++import random
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++import pytest
++import torch
++
++from boltz import main as boltz_main
++from boltz import serve
++
++
++def _launch(args, env, **kw):
++    code = "import sys; from boltz.serve import launch; sys.argv[0] = 'boltz'; launch()"
++    return subprocess.run([sys.executable, "-c", code, *args], env=env, **kw)
++
++
++@pytest.fixture
++def server(tmp_path):
++    sock = Path(f"/tmp/boltz-test-{os.getpid()}-{time.monotonic_ns()}.sock")  # short AF_UNIX path
++    env = {k: v for k, v in os.environ.items() if k != serve.SERVER_ENV_VAR}
++    code = "import sys; from boltz.serve import launch; sys.argv[0] = 'boltz'; launch()"
++    proc = subprocess.Popen(
++        [sys.executable, "-c", code, "serve", "--socket", str(sock)],
++        env=env,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.STDOUT,
++    )
++    deadline = time.monotonic() + 120
++    while not sock.exists():
++        if proc.poll() is not None or time.monotonic() > deadline:
++            proc.kill()
++            pytest.fail(f"server did not start: {proc.stdout.read().decode()}")
++        time.sleep(0.1)
++    yield sock, env
++    proc.terminate()
++    proc.wait(timeout=60)
++    assert not sock.exists()
++
++
++def test_request_round_trip_and_environment_check(server, tmp_path):
++    sock, env = server
++    env = {**env, serve.SERVER_ENV_VAR: str(sock)}
++    out = _launch(["predict", "--help"], env, capture_output=True, text=True, cwd=tmp_path)
++    assert out.returncode == 0, out.stderr
++    assert "Usage: boltz predict" in out.stdout
++
++    out = _launch(["predict", "missing.yaml"], env, capture_output=True, text=True, cwd=tmp_path)
++    assert out.returncode != 0
++    assert "missing.yaml" in out.stderr
++
++    bad = {**env, "BOLTZ_MPS_PRECISION": "bf16-mixed"}
++    out = _launch(["predict", "--help"], bad, capture_output=True, text=True, cwd=tmp_path)
++    assert out.returncode == 2
++    assert "BOLTZ_MPS_PRECISION" in out.stderr
++
++
++def test_launcher_reports_missing_server(tmp_path):
++    env = {**os.environ, serve.SERVER_ENV_VAR: str(tmp_path / "none.sock")}
++    out = _launch(["predict", "--help"], env, capture_output=True, text=True)
++    assert out.returncode == 1
++    assert "no boltz server is listening" in out.stderr
++
++
++class _Model:
++    loads = 0
++
++    @classmethod
++    def load_from_checkpoint(cls, checkpoint, strict, **kwargs):  # noqa: ARG003
++        cls.loads += 1
++        torch.randn(7)  # model construction draws from the CPU RNGs
++        np.random.rand(3)
++        random.random()
++        return cls()
++
++
++def _after_load(seed, cached):
++    torch.manual_seed(seed)
++    np.random.seed(seed)
++    random.seed(seed)
++    model = boltz_main._load_model(_Model, cached, x=1)
++    return model, (torch.rand(4), np.random.rand(2), random.random())
++
++
++def test_model_cache_replays_rng(monkeypatch, tmp_path):
++    ckpt = tmp_path / "m.ckpt"
++    ckpt.write_bytes(b"0")
++    monkeypatch.setattr(boltz_main, "_MODEL_CACHE", None)
++    cold = {seed: _after_load(seed, ckpt)[1] for seed in (0, 1)}
++    _Model.loads = 0
++
++    boltz_main.enable_model_cache()
++    first, rng = _after_load(0, ckpt)
++    again, rng2 = _after_load(0, ckpt)
++    assert again is first and _Model.loads == 1
++    other, rng3 = _after_load(1, ckpt)  # unseen RNG state: loads to replay it, keeps the model
++    assert other is first and _Model.loads == 2
++    for got, seed in ((rng, 0), (rng2, 0), (rng3, 1), (_after_load(1, ckpt)[1], 1)):
++        torch.testing.assert_close(got[0], cold[seed][0], rtol=0, atol=0)
++        np.testing.assert_array_equal(got[1], cold[seed][1])
++        assert got[2] == cold[seed][2]
++    assert _Model.loads == 2
++
++
++def _draw(path):
++    return f"{path}:{random.random():.6f}:{np.random.rand():.6f}:{torch.rand(1).item():.6f}"
++
++
++def test_fresh_process_inputs_matches_sequential(capsys):
++    torch.manual_seed(3)
++    np.random.seed(3)
++    random.seed(3)
++    expected = boltz_main._process_sequentially(_draw, ["a", "b"])
++    after = boltz_main._rng_states()
++
++    torch.manual_seed(3)
++    np.random.seed(3)
++    random.seed(3)
++    runner = serve._FreshProcessInputs()
++    try:
++        assert runner(_draw, ["a", "b"]) == expected
++    finally:
++        runner.close()
++    assert boltz_main._rng_key(boltz_main._rng_states()) == boltz_main._rng_key(after)
++    assert "100%" in capsys.readouterr().err  # the worker's progress bar is relayed
+-- 
+2.50.1 (Apple Git-155)
+

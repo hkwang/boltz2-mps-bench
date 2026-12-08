@@ -1,0 +1,438 @@
+From 32d69133a091d9b0ea346a26903ca9d6176a25dc Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Sun, 6 Dec 2026 09:57:29 -0800
+Subject: [PATCH 01/36] Speed up boltz predict start-up and teardown for
+ single-batch runs
+
+- Skip scipy truncated-normal weight draws while building a model that a
+  strict checkpoint load overwrites (checkpoint load 9.1 s -> 1.1 s on M5 Pro).
+  NumPy-RNG only, so the torch RNG stream and seeded outputs are unchanged.
+- For a single prediction batch, load in the main process instead of
+  spawning DataLoader workers (saves worker start-up and PyTorch's up-to-5 s
+  join timeout per worker at teardown), replaying worker 0's RNG seeding so
+  predictions stay bit-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/data/module/inferencev2.py         | 101 ++++++++++++++++++-
+ src/boltz/main.py                            |  77 +++++++++-----
+ src/boltz/model/layers/initialize.py         |  29 ++++++
+ tests/data/module/test_in_process_loading.py |  71 +++++++++++++
+ 4 files changed, 250 insertions(+), 28 deletions(-)
+ create mode 100644 tests/data/module/test_in_process_loading.py
+
+diff --git a/src/boltz/data/module/inferencev2.py b/src/boltz/data/module/inferencev2.py
+index aa7abd4..e6aa6f1 100644
+--- a/src/boltz/data/module/inferencev2.py
++++ b/src/boltz/data/module/inferencev2.py
+@@ -1,4 +1,7 @@
+ import pickle
++import random as py_random
++from collections.abc import Iterator
++from contextlib import contextmanager
+ from pathlib import Path
+ from typing import Optional
+ 
+@@ -304,6 +307,89 @@ class PredictionDataset(torch.utils.data.Dataset):
+         return len(self.manifest.records)
+ 
+ 
++@contextmanager
++def _worker_rng_scope(states: dict) -> Iterator[None]:
++    """Swap the process-global CPU RNGs for a DataLoader worker's, then restore.
++
++    ``states`` holds the worker's Python, NumPy and CPU torch RNG states and is
++    updated on exit, so successive items continue the worker's streams.
++    Accelerator generators (e.g. MPS/CUDA) are never touched.
++    """
++    saved = (py_random.getstate(), np.random.get_state(), torch.random.get_rng_state())
++    py_random.setstate(states["python"])
++    np.random.set_state(states["numpy"])
++    torch.random.set_rng_state(states["torch"])
++    try:
++        yield
++    finally:
++        states["python"] = py_random.getstate()
++        states["numpy"] = np.random.get_state()
++        states["torch"] = torch.random.get_rng_state()
++        py_random.setstate(saved[0])
++        np.random.set_state(saved[1])
++        torch.random.set_rng_state(saved[2])
++
++
++def _worker_zero_rng_states(base_seed: int) -> dict:
++    """RNG states that torch's DataLoader gives worker 0 for ``base_seed``."""
++    from torch.utils.data._utils.worker import _generate_state
++
++    saved = (py_random.getstate(), np.random.get_state(), torch.random.get_rng_state())
++    try:
++        # Mirrors torch.utils.data._utils.worker._worker_loop (worker_id=0),
++        # except that only the CPU torch generator is seeded.
++        py_random.seed(base_seed)
++        torch.random.default_generator.manual_seed(base_seed)
++        np.random.seed(_generate_state(base_seed, 0))
++        return {
++            "python": py_random.getstate(),
++            "numpy": np.random.get_state(),
++            "torch": torch.random.get_rng_state(),
++        }
++    finally:
++        py_random.setstate(saved[0])
++        np.random.set_state(saved[1])
++        torch.random.set_rng_state(saved[2])
++
++
++class _AsWorkerZeroDataset(torch.utils.data.Dataset):
++    """Load items in the main process with DataLoader worker 0's RNG streams.
++
++    Featurization draws from the global RNGs (e.g. reference-conformer
++    augmentation), which a worker seeds from the loader's base seed. Replaying
++    that seeding keeps predictions identical to a one-batch run that used
++    worker processes, without paying for worker start-up and shutdown.
++    """
++
++    def __init__(self, dataset: torch.utils.data.Dataset) -> None:
++        self.dataset = dataset
++        self._states: Optional[dict] = None
++
++    def start_epoch(self, base_seed: int) -> None:
++        self._states = _worker_zero_rng_states(base_seed)
++
++    def __len__(self) -> int:
++        return len(self.dataset)
++
++    def __getitem__(self, idx: int) -> dict:
++        if self._states is None:
++            msg = "_AsWorkerZeroDataset must be iterated through _AsWorkerZeroLoader"
++            raise RuntimeError(msg)
++        with _worker_rng_scope(self._states):
++            return self.dataset[idx]
++
++
++class _AsWorkerZeroLoader(DataLoader):
++    """Single-process DataLoader that seeds its dataset like worker 0."""
++
++    def _get_iterator(self):  # noqa: ANN202
++        iterator = super()._get_iterator()
++        # Every iterator draws _base_seed from the CPU torch RNG, with or
++        # without workers, so the main RNG stream matches a worker run too.
++        self.dataset.start_epoch(iterator._base_seed)  # noqa: SLF001
++        return iterator
++
++
+ class Boltz2InferenceDataModule(pl.LightningDataModule):
+     """DataModule for Boltz2 inference."""
+ 
+@@ -321,6 +407,7 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
+         override_method: Optional[str] = None,
+         affinity: bool = False,
+         pin_memory: bool = True,
++        in_process_as_worker: bool = False,
+     ) -> None:
+         """Initialize the DataModule.
+ 
+@@ -348,9 +435,16 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
+             The method to override.
+         pin_memory : bool
+             Whether to use pinned memory for DataLoader.
++        in_process_as_worker : bool
++            Load in the main process (``num_workers`` must be 0) but with the
++            RNG seeding a DataLoader worker would use. For a single batch this
++            reproduces a worker run exactly while skipping worker start-up and
++            shutdown.
+ 
+         """
+         super().__init__()
++        if in_process_as_worker and num_workers != 0:
++            raise ValueError("in_process_as_worker requires num_workers=0.")
+         if affinity and batch_size != 1:
+             raise ValueError("Affinity inference only supports batch_size=1.")
+         self.num_workers = num_workers
+@@ -365,6 +459,7 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
+         self.override_method = override_method
+         self.affinity = affinity
+         self.pin_memory = pin_memory
++        self.in_process_as_worker = in_process_as_worker
+ 
+     def predict_dataloader(self) -> DataLoader:
+         """Get the training dataloader.
+@@ -386,7 +481,11 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
+             override_method=self.override_method,
+             affinity=self.affinity,
+         )
+-        return DataLoader(
++        loader_cls = DataLoader
++        if self.in_process_as_worker:
++            dataset = _AsWorkerZeroDataset(dataset)
++            loader_cls = _AsWorkerZeroLoader
++        return loader_cls(
+             dataset,
+             batch_size=self.batch_size,
+             num_workers=self.num_workers,
+diff --git a/src/boltz/main.py b/src/boltz/main.py
+index 058007c..f6742ea 100644
+--- a/src/boltz/main.py
++++ b/src/boltz/main.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import math
+ import os
+ import pickle
+ import platform
+@@ -118,6 +119,17 @@ def _available_cpu_count() -> int:
+         return os.cpu_count() or 1
+ 
+ 
++def _in_process_loading(num_workers: int, num_records: int, batch_size: int) -> bool:
++    """Whether to load the only prediction batch in the main process.
++
++    With a single batch there is nothing for DataLoader workers to overlap
++    with, yet starting them and joining them at teardown (PyTorch waits up to
++    5 s per worker) costs several seconds. The data module then replays worker
++    0's RNG seeding, so predictions are unchanged.
++    """
++    return num_workers > 0 and math.ceil(num_records / max(batch_size, 1)) <= 1
++
++
+ def _resolve_affinity_max_parallel_samples(
+     max_parallel_samples: Optional[int],
+     diffusion_samples_affinity: int,
+@@ -1455,6 +1467,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+         PredictionError,
+     )
+     from boltz.model.models.boltz1 import Boltz1
++    from boltz.model.layers.initialize import skip_trunc_normal_init
+     from boltz.model.models.boltz2 import Boltz2
+ 
+     # PyTorch 2.6+ defaults torch.load to weights_only=True, which rejects
+@@ -1789,12 +1802,16 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+ 
+         # Create data module
+         if model == "boltz2":
++            in_process = _in_process_loading(
++                num_workers, len(processed.manifest.records), batch_size
++            )
+             data_module = Boltz2InferenceDataModule(
+                 manifest=processed.manifest,
+                 target_dir=processed.targets_dir,
+                 msa_dir=processed.msa_dir,
+                 mol_dir=mol_dir,
+-                num_workers=num_workers,
++                num_workers=0 if in_process else num_workers,
++                in_process_as_worker=in_process,
+                 batch_size=batch_size,
+                 constraints_dir=processed.constraints_dir,
+                 template_dir=processed.template_dir,
+@@ -1842,19 +1859,20 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             _validate_checkpoint_for_load(checkpoint, "Boltz-2 weights")
+         else:
+             _validate_checkpoint_for_load(checkpoint, "Boltz-1 weights")
+-        model_module = model_cls.load_from_checkpoint(
+-            checkpoint,
+-            strict=True,
+-            predict_args=predict_args,
+-            map_location=map_location,
+-            diffusion_process_args=asdict(diffusion_params),
+-            ema=False,
+-            use_kernels=not no_kernels,
+-            use_flash_attn=flash_attn,
+-            pairformer_args=asdict(pairformer_args),
+-            msa_args=asdict(msa_args),
+-            steering_args=asdict(steering_args),
+-        )
++        with skip_trunc_normal_init():  # strict load overwrites every weight
++            model_module = model_cls.load_from_checkpoint(
++                checkpoint,
++                strict=True,
++                predict_args=predict_args,
++                map_location=map_location,
++                diffusion_process_args=asdict(diffusion_params),
++                ema=False,
++                use_kernels=not no_kernels,
++                use_flash_attn=flash_attn,
++                pairformer_args=asdict(pairformer_args),
++                msa_args=asdict(msa_args),
++                steering_args=asdict(steering_args),
++            )
+         model_module.eval()
+ 
+         # Compute structure predictions
+@@ -1915,12 +1933,16 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+             output_dir=out_dir / "predictions",
+         )
+ 
++        in_process = _in_process_loading(
++            num_workers, len(manifest_filtered.records), 1
++        )
+         data_module = Boltz2InferenceDataModule(
+             manifest=manifest_filtered,
+             target_dir=out_dir / "predictions",
+             msa_dir=processed.msa_dir,
+             mol_dir=mol_dir,
+-            num_workers=num_workers,
++            num_workers=0 if in_process else num_workers,
++            in_process_as_worker=in_process,
+             # Keep affinity single-record until the batched affinity path is audited.
+             batch_size=1,
+             constraints_dir=processed.constraints_dir,
+@@ -1954,18 +1976,19 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+         _validate_checkpoint_for_load(
+             affinity_checkpoint, "Boltz-2 affinity weights"
+         )
+-        model_module = Boltz2.load_from_checkpoint(
+-            affinity_checkpoint,
+-            strict=True,
+-            predict_args=predict_affinity_args,
+-            map_location=map_location,
+-            diffusion_process_args=asdict(diffusion_params),
+-            ema=False,
+-            pairformer_args=asdict(pairformer_args),
+-            msa_args=asdict(msa_args),
+-            steering_args=asdict(steering_args),
+-            affinity_mw_correction=affinity_mw_correction,
+-        )
++        with skip_trunc_normal_init():  # strict load overwrites every weight
++            model_module = Boltz2.load_from_checkpoint(
++                affinity_checkpoint,
++                strict=True,
++                predict_args=predict_affinity_args,
++                map_location=map_location,
++                diffusion_process_args=asdict(diffusion_params),
++                ema=False,
++                pairformer_args=asdict(pairformer_args),
++                msa_args=asdict(msa_args),
++                steering_args=asdict(steering_args),
++                affinity_mw_correction=affinity_mw_correction,
++            )
+         model_module.eval()
+ 
+         trainer = create_trainer(pred_writer, len(manifest_filtered.records))
+diff --git a/src/boltz/model/layers/initialize.py b/src/boltz/model/layers/initialize.py
+index ace4a30..9622b06 100644
+--- a/src/boltz/model/layers/initialize.py
++++ b/src/boltz/model/layers/initialize.py
+@@ -16,6 +16,9 @@
+ # limitations under the License.
+ 
+ import math
++from collections.abc import Iterator
++from contextlib import contextmanager
++from contextvars import ContextVar
+ 
+ import numpy as np
+ import torch
+@@ -44,7 +47,33 @@ def _calculate_fan(linear_weight_shape, fan="fan_in"):
+     return f
+ 
+ 
++# While set, trunc_normal_init_ leaves weights untouched. Drawing them with
++# scipy's truncnorm takes several seconds for a full Boltz-2 model, and a
++# strict checkpoint load then overwrites every one of them.
++_skip_trunc_normal_init: ContextVar[bool] = ContextVar(
++    "boltz_skip_trunc_normal_init", default=False
++)
++
++
++@contextmanager
++def skip_trunc_normal_init() -> Iterator[None]:
++    """Skip truncated-normal weight draws while building a model to be loaded.
++
++    Only for constructing a model whose parameters are all about to be
++    replaced by a strict ``load_state_dict`` (e.g. ``load_from_checkpoint``
++    with ``strict=True``). The skipped draws use NumPy's global RNG, so the
++    torch RNG stream, and hence seeded inference, is unchanged.
++    """
++    token = _skip_trunc_normal_init.set(True)
++    try:
++        yield
++    finally:
++        _skip_trunc_normal_init.reset(token)
++
++
+ def trunc_normal_init_(weights, scale=1.0, fan="fan_in"):
++    if _skip_trunc_normal_init.get():
++        return
+     shape = weights.shape
+     f = _calculate_fan(shape, fan)
+     scale = scale / max(1, f)
+diff --git a/tests/data/module/test_in_process_loading.py b/tests/data/module/test_in_process_loading.py
+new file mode 100644
+index 0000000..3a493c7
+--- /dev/null
++++ b/tests/data/module/test_in_process_loading.py
+@@ -0,0 +1,71 @@
++"""In-process loading must reproduce a one-worker DataLoader's RNG streams."""
++
++import random
++
++import numpy as np
++import pytest
++import torch
++from torch.utils.data import DataLoader, Dataset
++
++from boltz.data.module.inferencev2 import _AsWorkerZeroDataset, _AsWorkerZeroLoader
++from boltz.main import _in_process_loading
++from boltz.model.layers.initialize import skip_trunc_normal_init, trunc_normal_init_
++
++
++class _RandomDraws(Dataset):
++    """Draws from every global RNG the way featurization can."""
++
++    def __len__(self) -> int:
++        return 3
++
++    def __getitem__(self, idx: int) -> dict:
++        return {
++            "torch": torch.randn(4),
++            "numpy": torch.from_numpy(np.random.rand(4)),
++            "python": torch.tensor([random.random() for _ in range(4)]),
++        }
++
++
++def _collect(loader):
++    return [{k: v.clone() for k, v in batch.items()} for batch in loader]
++
++
++@pytest.mark.parametrize("batch_size", [1, 3])
++def test_matches_single_worker_loader(batch_size):
++    torch.manual_seed(123)
++    expected = _collect(DataLoader(_RandomDraws(), batch_size=batch_size, num_workers=1))
++    after_worker_run = torch.randn(2)
++
++    torch.manual_seed(123)
++    loader = _AsWorkerZeroLoader(_AsWorkerZeroDataset(_RandomDraws()), batch_size=batch_size, num_workers=0)
++    got = _collect(loader)
++    after_in_process_run = torch.randn(2)
++
++    assert len(got) == len(expected)
++    for a, b in zip(expected, got):
++        for key in a:
++            torch.testing.assert_close(a[key], b[key], rtol=0, atol=0)
++    # The main-process CPU stream continues exactly as after a worker run.
++    torch.testing.assert_close(after_worker_run, after_in_process_run, rtol=0, atol=0)
++
++
++def test_dataset_requires_loader():
++    with pytest.raises(RuntimeError):
++        _AsWorkerZeroDataset(_RandomDraws())[0]
++
++
++@pytest.mark.parametrize(
++    ("workers", "records", "batch", "expected"),
++    [(2, 1, 1, True), (2, 2, 2, True), (2, 2, 1, False), (0, 1, 1, False), (1, 0, 1, True)],
++)
++def test_in_process_loading_policy(workers, records, batch, expected):
++    assert _in_process_loading(workers, records, batch) is expected
++
++
++def test_skip_trunc_normal_init_is_scoped():
++    w = torch.full((8, 8), 7.0)
++    with skip_trunc_normal_init():
++        trunc_normal_init_(w)
++    assert torch.all(w == 7.0)
++    trunc_normal_init_(w)
++    assert not torch.all(w == 7.0)
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,66 @@
+stock l0092_gal r0 29.22 s  power: 65W 99%; finishing charge powermode=2 thermal=
+stock pdl1_hbr35dm r0 55.78 s  power: 65W 99%; finishing charge powermode=2 thermal=
+stock l0092_gal r1 29.35 s  power: 65W 99%; finishing charge powermode=2 thermal=
+stock pdl1_hbr35dm r1 56.19 s  power: 65W 99%; finishing charge powermode=2 thermal=
+stock l0092_gal r2 29.41 s  power: 65W 99%; finishing charge powermode=2 thermal=
+stock pdl1_hbr35dm r2 56.21 s  power: 65W 99%; finishing charge powermode=2 thermal=
+head32 l0092_gal r0 10.94 s  power: 65W 99%; finishing charge powermode=2 thermal=
+head32 pdl1_hbr35dm r0 28.73 s  power: 65W 99%; finishing charge powermode=2 thermal=
+head32 l0092_gal r1 11.02 s  power: 65W 99%; finishing charge powermode=2 thermal=
+head32 pdl1_hbr35dm r1 28.69 s  power: 65W 99%; finishing charge powermode=2 thermal=
+head32 l0092_gal r2 11.16 s  power: 65W 99%; finishing charge powermode=2 thermal=
+head32 pdl1_hbr35dm r2 29.92 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h l0092_gal r0 9.80 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h pdl1_hbr35dm r0 16.76 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h l0092_gal r1 8.90 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h pdl1_hbr35dm r1 16.69 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h l0092_gal r2 8.91 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h pdl1_hbr35dm r2 16.86 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h l0092_gal r0 7.25 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h pdl1_hbr35dm r0 14.19 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h l0092_gal r1 7.24 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h pdl1_hbr35dm r1 14.20 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h l0092_gal r2 7.16 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h pdl1_hbr35dm r2 14.19 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h l0092_gal r0 6.93 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h pdl1_hbr35dm r0 12.45 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h l0092_gal r1 6.91 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h pdl1_hbr35dm r1 12.25 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h l0092_gal r2 6.83 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h pdl1_hbr35dm r2 12.21 s  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h l0092_gal_r0 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h pdl1_hbr35dm_r0 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h l0092_gal_r1 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h pdl1_hbr35dm_r1 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h l0092_gal_r2 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s32h pdl1_hbr35dm_r2 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h l0092_gal_r0 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h pdl1_hbr35dm_r0 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h l0092_gal_r1 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h pdl1_hbr35dm_r1 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h l0092_gal_r2 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s16h pdl1_hbr35dm_r2 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h l0092_gal_r0 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h pdl1_hbr35dm_r0 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h l0092_gal_r1 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h pdl1_hbr35dm_r1 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h l0092_gal_r2 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=
+s1h pdl1_hbr35dm_r2 {}
+  power: 65W 99%; finishing charge powermode=2 thermal=

@@ -1,0 +1,9 @@
+version: 1
+sequences:
+  - protein:
+      id: A
+      sequence: MKKYVCTVCGYEYDPAEGDPDNGVKPGTAFEDVPADWVCPICGAPKSEFEPA
+      msa: bench/msas/1rdv_0.csv
+  - ligand:
+      id: B
+      ccd: 'FE'

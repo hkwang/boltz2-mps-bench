@@ -1,0 +1,7 @@
+build,mode,target,median_s,min_s,max_s,runs_s,ca_rmsd_vs_stock_same_session_A,commit,power,cooling,source
+stock,cold,l0092_gal,29.68,29.53,30.59,30.59 29.68 29.53,0,2d3f8ac,"94 W charger, 99%, high power mode",no fan,bench/results/cli/stock_b
+stock,cold,pdl1_hbr35dm,56.33,56.09,56.33,56.33 56.33 56.09,0,2d3f8ac,"94 W charger, 99%, high power mode",no fan,bench/results/cli/stock_b
+s32j,cold,l0092_gal,7.56,7.54,7.70,7.54 7.70 7.56,2.9e-05,6786dd7,"94 W charger, 99%, high power mode",no fan,bench/results/cli/s32j_b
+s32j,cold,pdl1_hbr35dm,14.74,14.60,15.09,14.60 14.74 15.09,4.3e-05,6786dd7,"94 W charger, 99%, high power mode",no fan,bench/results/cli/s32j_b
+s32j,warm,l0092_gal,5.14,5.14,5.14,5.14 5.14 5.14,2.9e-05,6786dd7,"94 W charger, 99%, high power mode",no fan,bench/results/srv_s32j (first request 8.91 s discarded)
+s32j,warm,pdl1_hbr35dm,12.35,12.31,12.43,12.35 12.31 12.43,4.3e-05,6786dd7,"94 W charger, 99%, high power mode",no fan,bench/results/srv_s32j (first request 12.46 s discarded)

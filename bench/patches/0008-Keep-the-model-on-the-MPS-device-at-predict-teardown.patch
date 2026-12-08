@@ -1,0 +1,139 @@
+From fadf216bbdbb33a791e588a460a8de0420a30fea Mon Sep 17 00:00:00 2001
+From: Harrison Wang <wangharrison0@gmail.com>
+Date: Sun, 6 Dec 2026 17:27:54 -0800
+Subject: [PATCH 08/36] Keep the model on the MPS device at predict teardown
+
+Lightning's strategy teardown copies the whole model back to the CPU
+after each trainer.predict. On MPS that is wasted work at the end of a
+CLI run and would force an in-process caller to move the weights back.
+Use a SingleDeviceStrategy subclass on MPS that runs the rest of
+teardown but leaves the module where it is. l0092_gal fp32 predictions
+are bit-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/boltz/main.py                     | 25 ++++++++++++++
+ src/boltz/upstream/contract.json      |  2 +-
+ tests/test_keep_on_device_strategy.py | 48 +++++++++++++++++++++++++++
+ 3 files changed, 74 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test_keep_on_device_strategy.py
+
+diff --git a/src/boltz/main.py b/src/boltz/main.py
+index 804df69..aa6ba50 100644
+--- a/src/boltz/main.py
++++ b/src/boltz/main.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import functools
+ import math
+ import os
+ import pickle
+@@ -1154,6 +1155,28 @@ def _records_with_stereocenters(processed: "BoltzProcessedInput") -> list[str]:
+     return flagged
+ 
+ 
++@functools.cache
++def _keep_on_device_strategy():  # noqa: ANN202
++    """Single-device strategy class whose teardown leaves the model on the device.
++
++    Lightning's teardown copies the whole model back to the CPU after every
++    predict call. On MPS that copy is wasted work at the end of a CLI run, and
++    an in-process caller that predicts again would have to move the weights
++    back (and re-specialize compiled graphs). Everything else in teardown runs.
++    """
++    from pytorch_lightning.strategies import SingleDeviceStrategy
++
++    class KeepOnDeviceStrategy(SingleDeviceStrategy):
++        def teardown(self) -> None:
++            module, self._lightning_module = self._lightning_module, None
++            try:
++                super().teardown()
++            finally:
++                self._lightning_module = module
++
++    return KeepOnDeviceStrategy
++
++
+ @cli.command(context_settings={"show_default": True})
+ @click.argument("data", type=click.Path(exists=True))
+ @click.option(
+@@ -1795,6 +1818,8 @@ def predict(  # noqa: C901, PLR0915, PLR0912
+                 )
+         elif accelerator == "xpu":
+             phase_strategy = SingleDeviceStrategy(device=torch.device("xpu", xpu_index))
++        elif accelerator == "mps":
++            phase_strategy = _keep_on_device_strategy()(device=torch.device("mps", 0))
+         return Trainer(
+             default_root_dir=out_dir,
+             strategy=phase_strategy,
+diff --git a/src/boltz/upstream/contract.json b/src/boltz/upstream/contract.json
+index fc63c0a..75e02a0 100644
+--- a/src/boltz/upstream/contract.json
++++ b/src/boltz/upstream/contract.json
+@@ -238,7 +238,7 @@
+     "data/write/pdb.py": "bf7f59ca039609db870048eb6f6ab3e99112a4680fc3d9592cedf7ac17f0e8d2",
+     "data/write/utils.py": "d8fcef78ce2a67b01a76bbb5433a22d83862b7fb382d7973e1c797a46262e32d",
+     "data/write/writer.py": "33e9c462e8f943830f2bc9a0f01ba8c08a50124dff3ebfbfd9a4035638e027ec",
+-    "main.py": "690a796bbb06dc3471b2b5742df18c3515c538dd48d3fd52444a546a3af2e4a4",
++    "main.py": "f5d3e0461692b6219f80ca31b0d9ca97f14f5025f4978db893528bfde53c2b82",
+     "model/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "model/layers/attention.py": "db5e82121daacd1865999aa8ce6357596454f24a76c8f82f090cf87274bdd3d1",
+diff --git a/tests/test_keep_on_device_strategy.py b/tests/test_keep_on_device_strategy.py
+new file mode 100644
+index 0000000..ccf58ea
+--- /dev/null
++++ b/tests/test_keep_on_device_strategy.py
+@@ -0,0 +1,48 @@
++"""The MPS predict strategy keeps the model on the device after teardown."""
++
++import pytest
++import torch
++
++from boltz.main import _keep_on_device_strategy
++
++
++@pytest.mark.mps
++@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
++def test_teardown_keeps_model_on_device():
++    import pytorch_lightning as pl
++
++    class Tiny(pl.LightningModule):
++        def __init__(self):
++            super().__init__()
++            self.layer = torch.nn.Linear(4, 4)
++
++        def predict_step(self, batch, batch_idx):
++            return self.layer(batch)
++
++    strategy = _keep_on_device_strategy()(device=torch.device("mps", 0))
++    model = Tiny()
++    trainer = pl.Trainer(
++        accelerator="mps",
++        devices=1,
++        strategy=strategy,
++        logger=False,
++        enable_progress_bar=False,
++        enable_checkpointing=False,
++    )
++    loader = torch.utils.data.DataLoader(torch.randn(3, 4), batch_size=3)
++    out = trainer.predict(model, dataloaders=loader)
++    assert model.layer.weight.device.type == "mps"
++    assert strategy.lightning_module is model
++
++    # A second predict call on the same (already on-device) model still works.
++    trainer = pl.Trainer(
++        accelerator="mps",
++        devices=1,
++        strategy=_keep_on_device_strategy()(device=torch.device("mps", 0)),
++        logger=False,
++        enable_progress_bar=False,
++        enable_checkpointing=False,
++    )
++    out2 = trainer.predict(model, dataloaders=loader)
++    torch.testing.assert_close(out2[0], out[0])
++    assert model.layer.weight.device.type == "mps"
+-- 
+2.50.1 (Apple Git-155)
+

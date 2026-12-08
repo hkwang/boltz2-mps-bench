@@ -1,0 +1,61 @@
+Traceback (most recent call last):
+  File "/Users/hwang/Documents/UCSF/kernels/bench/tools/try_compile_score.py", line 14, in <module>
+    out=f(); torch.mps.synchronize()
+        ^^^
+  File "/Users/hwang/Documents/UCSF/kernels/bench/tools/try_compile_score.py", line 12, in f
+    with torch.autocast('mps', dtype=dtype): return orig(cap["x"], cap["sigma"], cap["kw"])
+                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/boltz-community/src/boltz/model/modules/diffusionv2.py", line 301, in preconditioned_network_forward
+    r_update = self.score_model(
+               ^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py", line 563, in __call__
+    return super().__call__(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1787, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1798, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py", line 1265, in compile_wrapper
+    result = fn(*args, **kwargs)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1787, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1798, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/boltz-community/src/boltz/model/modules/diffusionv2.py", line 137, in forward
+    def forward(
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py", line 1552, in _fn
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_functorch/aot_autograd.py", line 1289, in forward
+    return compiled_fn(full_args)
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/runtime_wrappers.py", line 2610, in __call__
+    return self.compiled_fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/runtime_wrappers.py", line 1204, in runtime_wrapper
+    result = _codegen_runtime_wrapper(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/codegen.py:codegen(runtime_wrapper_orchestration)", line 8, in _runtime_wrapper
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_inductor/output_code.py", line 830, in __call__
+    return self.current_callable(inputs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/var/folders/2d/sd1558fx2mb4tlpppd1rq0nm0000gn/T/torchinductor_hwang/zo/czowglxdyxu5ccw6kijpxxoheagtjzxye43qjhnmrihopimle7cn.py", line 2909, in call
+    extern_kernels.mm(reinterpret_tensor(buf79, (2048, 128), (128, 1), 0), reinterpret_tensor(buf80, (128, 128), (1, 128), 0), out=buf81)
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_compile.py", line 54, in inner
+    return disable_fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py", line 1552, in _fn
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_functorch/_aot_autograd/runtime_wrappers.py", line 492, in __torch_dispatch__
+    res = func(*args, **kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hwang/Documents/UCSF/kernels/env/lib/python3.12/site-packages/torch/_ops.py", line 916, in __call__
+    return self._op(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: expected mat1 and mat2 to have the same dtype, but got: float != c10::BFloat16

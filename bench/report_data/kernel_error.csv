@@ -1,0 +1,7 @@
+kernel,commit,mode,reference,before_kernel,before_lo,before_hi,after_kernel,after_lo,after_hi,note
+Pair-bias LayerNorm + projection,6786dd7,fp32 (all configs),fp64 (CPU),MPS LayerNorm + Linear,1.19e-06,1.44e-06,fused kernel,3.8e-07,4.8e-07,"N=274, 3 runs"
+Triangle attention module,uncommitted,fp32-accurate (TERMS=3),CPU fp32,simdgroup fp32 core,1.1e-06,1.57e-06,"tensor-op core, exact fp32",1.13e-06,1.56e-06,"start+end node, N=37/70/274"
+Triangle attention core,64d16dd,fp16 operands (TERMS=1),CPU fp32,fp32 q/k/v/g,0.000598,0.000598,fp16 q/k/v/g,0.000606,0.000606,N=274
+Triangle attention module,1d975fb,fp16 operands (TERMS=1),CPU fp32,simdgroup core,0.000683,0.000811,"tensor-op core, fp16 S/P",0.000685,0.00081,"start+end node, N=37/70/274"
+Token attention (denoiser),deff97b,fp16 denoiser,fp32 einsum,simdgroup kernel,0.000288,0.000298,tensor-op kernel,0.000288,0.000298,N=130/274
+"GEMM, fp32 operands",ac7c460,fp32-accurate,fp64 (CPU),MPS fp32 matmul,3.14e-07,3.14e-07,tensor-op fp32 matmul2d,3.14e-07,3.14e-07,"M=65536, K=64"
